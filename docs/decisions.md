@@ -1,0 +1,93 @@
+# den Decisions
+
+This file is deliberately ordinary Markdown. It has no required frontmatter;
+den must be able to index and retrieve it as an existing document.
+
+## D-001: Git is authoritative
+
+Git-tracked source documents are the canonical knowledge source. The semantic
+index is a local, rebuildable derivative and is never committed.
+
+## D-002: Tracking uses a Git attribute
+
+The repository owner selects knowledge files with a den-specific Git attribute
+similar to `.gitattributes`. The rule answers only whether a path is indexed.
+It does not require document metadata or impose a document taxonomy.
+
+## D-003: The commit hook indexes staged content
+
+The pre-commit integration must read the exact staged blob for each selected
+path. It must not index unstaged worktree edits. A failed index update blocks
+the commit; repeated updates for the same staged tree are idempotent.
+
+## D-004: CLI flags are the configuration interface
+
+The first version exposes configuration through explicit command-line flags.
+It does not parse application configuration from environment variables. D-009
+adds the standard XDG storage location as a scoped exception, overridable by a
+CLI flag. Manual CLI commands and the pre-commit hook use the same executable.
+
+## D-005: Human judgment controls document lifecycle
+
+Den may return search results and operational information. It does not
+automatically classify contradictions, mark documents obsolete, supersede
+documents, or delete documents. The user or agent makes those decisions.
+
+## D-006: Self-verification requirement
+
+The den implementation must verify its own document workflow using this file:
+
+- no metadata is required to index it;
+- the den tracking rule can select it;
+- search returns its path and relevant line context;
+- staged indexing uses the staged version.
+
+This requirement exists so the tool's design cannot drift away from the
+workflow it is meant to support.
+
+## D-007: File reading is outside den's scope
+
+Den discovers relevant documents through search and returns paths, excerpts,
+and line context. It does not provide an `open` or `read` command. Users and
+agents already have tools to inspect and edit files.
+
+## D-008: Evaluate Bekko with ONNX Runtime
+
+The first embedding prototype uses `hotchpotch/bekko-embedding-v1-a8m`
+with ONNX Runtime through the Rust `ort` binding. This is a feasibility
+experiment, not final approval of the model or distribution format.
+
+Keep model files outside Git. D-009 defines runtime downloads; explicit local
+model/tokenizer overrides remain available in the prototype. Supply the runtime
+path through a CLI flag. Encode raw text without query/document prefixes. Apply
+attention-mask mean pooling, optional Matryoshka truncation, then L2
+normalization.
+
+The original sub-100-MB distribution objective remains unresolved: the
+author-recommended ONNX model alone exceeds that limit. Report measured asset
+sizes and actual retrieval behavior rather than assuming compliance.
+
+## D-009: Pin model revisions and retain downloaded assets
+
+Resolve the model repository's current Hugging Face commit on first use and
+record its full SHA with the model name in `.den/model.json`. This pin refers
+to the model, independently of the `hf-hub` crate version. Do not silently
+follow remote updates. An explicit revision may replace the project pin.
+
+Store downloaded assets under the user's persistent XDG data directory, with
+`--data-dir` as an explicit override. These are retained application data, not
+evictable cache. Project state must not contain machine-specific model paths.
+Verify complete downloads before publishing references. See `MODEL_STORAGE.md`.
+
+## D-010: SQLx and library-backed offline indexing
+
+`den index` manages `.den/index.sqlite` through SQLx migrations and loads the
+statically linked sqlite-vec extension on every connection. The index stores
+vectors and source references, not source text. `text-splitter` uses the pinned
+Bekko tokenizer for token budgets; Markdown, code, and text routes are selected
+by filename type, with compiled Tree-sitter grammars for supported languages.
+
+Indexing freezes the selected worktree or staged Git snapshot before chunking,
+revalidates it before commit, and publishes changes in one transaction. A
+failed encode or changed source leaves the prior index queryable. Progress is
+interactive for humans and disabled for JSON output.

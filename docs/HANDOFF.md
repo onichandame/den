@@ -18,6 +18,18 @@ engineering repository `../quantor`.
 
 ## 2. Confirmed design decisions
 
+### 2.0 Warm daemon for search
+
+The embedding model and ONNX Runtime are too expensive to initialize for each
+one-off query. The CLI therefore keeps the model warm in a per-repository
+Unix-domain-socket daemon. The daemon owns one SQLite pool and one Bekko model;
+the CLI sends newline-delimited JSON requests and receives newline-delimited
+JSON responses. `den search` connects first and automatically starts a
+foreground child daemon when no socket is reachable. `den daemon start
+--foreground`, `den daemon stop`, and `den daemon status` are the explicit
+operator controls. The daemon is a performance boundary only; Git files and
+the SQLite index remain the sources defined below.
+
 ### 2.1 Git remains authoritative
 
 - Git-tracked source files are the canonical knowledge source.
@@ -97,7 +109,6 @@ den install-hook
 den index
 den index --staged
 den search <query>
-den open <document-or-result>
 den rebuild
 den status
 ```
@@ -123,13 +134,9 @@ The search layer should use a local hybrid index:
 - vector search for conceptual and Chinese/English paraphrase queries;
 - rank fusion or local reranking when both signals are available.
 
-QMD is the current preferred candidate for the search engine because it offers
-local SQLite FTS5/BM25 search, local vector search, and hybrid ranking without
-requiring Elasticsearch or a hosted vector service. It is an integration
-candidate, not a hard dependency until the new agent validates installation,
-licensing, incremental update behavior, and staged-content support.
-
-Do not build a custom vector database in the first implementation.
+QMD was an initial candidate, but den now uses SQLx-managed SQLite with the
+statically linked sqlite-vec extension. The approved embedding experiment is
+Bekko a8m with ONNX Runtime. QMD is not a dependency.
 
 ### 2.7 Index storage
 
@@ -138,25 +145,30 @@ ignored directory, for example:
 
 ```text
 .den/
-  index/
-  cache/
-  state/
-  audit.sqlite
+  model.json
+  index.sqlite
+  index.lock
 ```
 
 The directory name and schema are implementation details, but these properties
 are required:
 
 - ignored by Git;
-- safe to delete and rebuild;
-- keyed to the repository and source revision;
+- index state is safe to delete and rebuild; preserve `model.json` when the
+  exact model version must be retained;
+- keyed to the repository and source snapshot;
 - protected against concurrent CLI and hook writers;
 - no source document is lost if the index is deleted.
 
-The source revision should be recorded so `status` can identify a stale index.
-The index does not need content hashes as an experiment contract; ordinary
-incremental indexing may use Git blob IDs or another internal identity to
-avoid unnecessary re-embedding.
+`den index` automatically runs SQLx migrations. It freezes the selected
+worktree or staged Git snapshot, splits files with `text-splitter`, embeds them
+with the pinned Bekko tokenizer/model, and publishes changes in one SQLite
+transaction. The database stores paths, full file hashes, byte and line/column
+spans, chunk hashes, and vectors; it does not store document text. Interactive
+progress is suppressed by `--json`. The source snapshot and pipeline
+fingerprint prevent changed model, tokenizer, splitter, grammar, or chunk
+settings from silently sharing an old vector space. Unchanged chunks reuse
+existing vectors.
 
 ## 3. Search result contract
 
@@ -232,12 +244,11 @@ does not drive automatic lifecycle decisions.
 
 ### Phase 2: local hybrid search backend
 
-- evaluate QMD as an external local backend;
-- define a small backend trait so the CLI and hook do not depend on QMD's
-  command syntax everywhere;
-- implement full rebuild and staged incremental update;
-- add human and JSON search output;
-- record source revision and index status.
+- query sqlite-vec for vector candidates;
+- read current source files and reject candidates whose full file or chunk hash
+  no longer matches;
+- return source text and exact position with an explicit stale-index warning;
+- add lexical FTS5 search and reciprocal-rank hybrid ranking.
 
 ### Phase 3: correctness and recovery
 

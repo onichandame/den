@@ -1,4 +1,21 @@
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use den::{
+    database,
+    models::{select_reference, ModelStore},
+    source::repository,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    process::{Command as ProcessCommand, ExitCode, Stdio},
+    time::{Duration, Instant},
+};
+#[cfg(unix)]
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,6 +35,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Download or list persistent, commit-pinned local models.
+    Model {
+        #[command(subcommand)]
+        command: ModelCommand,
+    },
     /// Install or inspect the repository pre-commit hook.
     InstallHook(InstallHookArgs),
 
@@ -27,14 +49,74 @@ enum Command {
     /// Search the local index and print ranked document excerpts.
     Search(SearchArgs),
 
-    /// Open a document or search result with source context.
-    Open(OpenArgs),
+    /// Run the persistent local embedding worker.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
 
     /// Delete and rebuild the local derivative index from Git files.
     Rebuild(RebuildArgs),
 
     /// Report local index state and whether it is stale relative to Git.
     Status(StatusArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonCommand {
+    /// Start the worker; foreground is intended for debugging and supervision.
+    Start {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        runtime: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Stop the worker for this repository.
+    Stop {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+    /// Report whether the worker socket is reachable.
+    Status {
+        #[arg(long)]
+        repo: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommand {
+    /// Prepare Bekko assets; resolve HF's current commit only if no version is pinned.
+    Fetch {
+        /// Exact HF commit hash; defaults to project pin, otherwise current main.
+        #[arg(long)]
+        revision: Option<String>,
+        /// Store model reference in this project's .den/model.json after success.
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
+        /// Persistent den data root; defaults to $XDG_DATA_HOME/den on Linux.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Require already-installed assets; never contact the network.
+        #[arg(long)]
+        offline: bool,
+        /// Emit the portable model reference as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List locally prepared model versions; no network or automatic deletion.
+    List {
+        /// Persistent den data root; defaults to the platform user data directory.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -65,6 +147,30 @@ struct IndexArgs {
     /// Print machine-readable JSON instead of terminal progress output.
     #[arg(long)]
     json: bool,
+
+    /// Persistent model data root; defaults to the standard user data directory.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// ONNX Runtime shared library. If omitted, use the unique runtime under the den data directory.
+    #[arg(long)]
+    runtime: Option<PathBuf>,
+
+    /// Never download model files or resolve a remote model revision.
+    #[arg(long)]
+    offline: bool,
+
+    /// CPU inference threads.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    threads: u16,
+
+    /// Maximum content tokens per chunk, excluding model special tokens.
+    #[arg(long, default_value_t = 480, value_parser = clap::value_parser!(u16).range(8..=510))]
+    chunk_tokens: u16,
+
+    /// Target overlap budget for adjacent chunks; must be below min(256, chunk-tokens).
+    #[arg(long, default_value_t = 32)]
+    overlap: u16,
 }
 
 #[derive(Debug, Args)]
@@ -81,13 +187,33 @@ struct SearchArgs {
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
 
-    /// Select a search signal for the backend placeholder.
-    #[arg(long, value_enum, default_value_t = SearchMode::Hybrid)]
+    /// Select the retrieval signal. Only semantic is implemented initially.
+    #[arg(long, value_enum, default_value_t = SearchMode::Semantic)]
     mode: SearchMode,
 
     /// Print machine-readable JSON results.
     #[arg(long)]
     json: bool,
+
+    /// Repository root. Defaults to discovery from the current directory.
+    #[arg(long, value_name = "PATH")]
+    repo: Option<PathBuf>,
+
+    /// Persistent model data root; defaults to the standard user data directory.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+
+    /// ONNX Runtime shared library override. Normally downloaded automatically.
+    #[arg(long)]
+    runtime: Option<PathBuf>,
+
+    /// Never download model or runtime files.
+    #[arg(long)]
+    offline: bool,
+
+    /// CPU inference threads.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    threads: u16,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -98,25 +224,6 @@ enum SearchMode {
     Lexical,
     /// Match conceptual similarity using embeddings.
     Semantic,
-}
-
-#[derive(Debug, Args)]
-struct OpenArgs {
-    /// Repository-relative path or result identifier to open.
-    #[arg(value_name = "DOCUMENT")]
-    document: String,
-
-    /// Start output at this 1-based line number.
-    #[arg(long, default_value_t = 1, value_name = "LINE")]
-    line: usize,
-
-    /// Number of source lines to show.
-    #[arg(long, default_value_t = 40, value_name = "COUNT")]
-    lines: usize,
-
-    /// Print machine-readable JSON source context.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -145,20 +252,579 @@ struct StatusArgs {
     json: bool,
 }
 
-fn main() {
-    let cli = Cli::parse();
-
+async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Model { command } => match command {
+            ModelCommand::Fetch {
+                revision,
+                project_dir,
+                data_dir,
+                offline,
+                json,
+            } => {
+                let store = ModelStore::new(data_dir.as_deref())?;
+                let reference =
+                    select_reference(&store, project_dir.as_deref(), revision.as_deref(), offline)?;
+                let files = store.ensure(&reference, offline)?;
+                if let Some(project) = project_dir {
+                    files.reference.write(&project)?;
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&files.reference)?);
+                } else {
+                    println!(
+                        "Ready: {}@{}\nPersistent data: {}",
+                        reference.model,
+                        reference.revision,
+                        store.root().display()
+                    );
+                }
+            }
+            ModelCommand::List { data_dir, json } => {
+                let installed = ModelStore::new(data_dir.as_deref())?.installed()?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&installed)?);
+                } else {
+                    for reference in installed {
+                        println!("{}@{}", reference.model, reference.revision);
+                    }
+                }
+            }
+        },
         Command::InstallHook(args) => placeholder("install-hook", format!("{args:?}")),
-        Command::Index(args) => placeholder("index", format!("{args:?}")),
-        Command::Search(args) => placeholder("search", format!("{args:?}")),
-        Command::Open(args) => placeholder("open", format!("{args:?}")),
+        Command::Index(args) => {
+            let json = args.json;
+            let summary = index_via_daemon(args).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!(
+                    "Indexed {} files / {} chunks ({}) in {} ms",
+                    summary.files, summary.chunks, summary.source, summary.elapsed_ms
+                );
+                println!("Files: +{} ~{} -{}, {} unchanged | Vectors: {} encoded, {} reused | Text splitter: {} files",
+                    summary.added, summary.updated, summary.deleted, summary.unchanged, summary.embedded, summary.reused, summary.text_files);
+            }
+        }
+        Command::Search(args) => search(args).await?,
+        Command::Daemon { command } => daemon(command).await?,
         Command::Rebuild(args) => placeholder("rebuild", format!("{args:?}")),
         Command::Status(args) => placeholder("status", format!("{args:?}")),
+    }
+    Ok(())
+}
+
+#[cfg(feature = "bekko")]
+async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
+    let root = repository(args.repo.as_deref().map(Path::new))?;
+    let request = DaemonRequest {
+        method: "index",
+        query: "",
+        limit: 0,
+        path: None,
+        json: args.json,
+        staged: args.staged,
+        all: args.all,
+        offline: args.offline,
+        threads: args.threads,
+        chunk_tokens: args.chunk_tokens,
+        overlap: args.overlap,
+    };
+    if let Ok(summary) = try_daemon_index(&socket_path(&root), &request).await {
+        return Ok(summary);
+    }
+    let current = std::env::current_exe()?;
+    let mut command = ProcessCommand::new(current);
+    command
+        .args(["daemon", "start", "--foreground", "--repo"])
+        .arg(&root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null());
+    if let Some(data_dir) = &args.data_dir {
+        command.args(["--data-dir"]).arg(data_dir);
+    }
+    if let Some(runtime) = &args.runtime {
+        command.args(["--runtime"]).arg(runtime);
+    }
+    if args.offline {
+        command.arg("--offline");
+    }
+    let _child = command.spawn().context("start den daemon")?;
+    for _ in 0..600 {
+        if let Ok(summary) = try_daemon_index(&socket_path(&root), &request).await {
+            return Ok(summary);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    anyhow::bail!(
+        "daemon did not become ready at {}; run `den daemon start --foreground` for diagnostics",
+        socket_path(&root).display()
+    )
+}
+
+#[cfg(not(feature = "bekko"))]
+async fn index_via_daemon(_: IndexArgs) -> Result<den::index::Summary> {
+    anyhow::bail!("index encoding requires building den with the bekko feature")
+}
+
+#[cfg(feature = "bekko")]
+async fn search(args: SearchArgs) -> Result<()> {
+    if !matches!(args.mode, SearchMode::Semantic) {
+        anyhow::bail!("search mode is not implemented; use --mode semantic");
+    }
+    let root = repository(args.repo.as_deref())?;
+    let socket = socket_path(&root);
+    if try_daemon_search(&socket, &args).await.is_ok() {
+        return Ok(());
+    }
+    let current = std::env::current_exe()?;
+    let mut command = ProcessCommand::new(current);
+    command
+        .args(["daemon", "start", "--foreground", "--repo"])
+        .arg(&root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .stdin(Stdio::null());
+    if let Some(data_dir) = &args.data_dir {
+        command.args(["--data-dir"]).arg(data_dir);
+    }
+    if let Some(runtime) = &args.runtime {
+        command.args(["--runtime"]).arg(runtime);
+    }
+    if args.offline {
+        command.arg("--offline");
+    }
+    let _child = command.spawn().context("start den daemon")?;
+    // Model/session loading can take several seconds on the first request.
+    for _ in 0..600 {
+        if try_daemon_search(&socket, &args).await.is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    anyhow::bail!(
+        "daemon did not become ready at {}; run `den daemon start --foreground` for diagnostics",
+        socket.display()
+    )
+}
+
+#[cfg(unix)]
+async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
+    let mut stream = UnixStream::connect(socket).await?;
+    let request = DaemonRequest {
+        method: "search",
+        query: &args.query,
+        limit: args.limit,
+        path: args.path.clone(),
+        json: args.json,
+        staged: false,
+        all: false,
+        offline: args.offline,
+        threads: args.threads,
+        chunk_tokens: 480,
+        overlap: 32,
+    };
+    stream
+        .write_all(serde_json::to_string(&request)?.as_bytes())
+        .await?;
+    stream.write_all(b"\n").await?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await?;
+    let response: SearchResponse = serde_json::from_str(&line)?;
+    print_response(&response, args.json);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn try_daemon_index(
+    socket: &Path,
+    request: &DaemonRequest<'_>,
+) -> Result<den::index::Summary> {
+    let mut stream = UnixStream::connect(socket).await?;
+    stream
+        .write_all(serde_json::to_string(request)?.as_bytes())
+        .await?;
+    stream.write_all(b"\n").await?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).await?;
+    Ok(serde_json::from_str::<IndexResponse>(&line)?.summary)
+}
+
+#[cfg(not(unix))]
+async fn try_daemon_search(_: &Path, _: &SearchArgs) -> Result<()> {
+    anyhow::bail!("daemon currently requires Unix domain sockets")
+}
+
+#[cfg(unix)]
+async fn daemon(command: DaemonCommand) -> Result<()> {
+    match command {
+        DaemonCommand::Start {
+            repo,
+            data_dir,
+            runtime,
+            offline,
+            ..
+        } => daemon_start(repo, data_dir, runtime, offline).await,
+        DaemonCommand::Stop { repo } => {
+            daemon_send(
+                repo,
+                DaemonRequest {
+                    method: "shutdown",
+                    query: "",
+                    limit: 0,
+                    path: None,
+                    json: false,
+                    staged: false,
+                    all: false,
+                    offline: false,
+                    threads: 1,
+                    chunk_tokens: 480,
+                    overlap: 32,
+                },
+            )
+            .await
+        }
+        DaemonCommand::Status { repo } => {
+            let root = repository(repo.as_deref())?;
+            UnixStream::connect(socket_path(&root))
+                .await
+                .context("daemon is not running")?;
+            println!("ready");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn daemon(_: DaemonCommand) -> Result<()> {
+    anyhow::bail!("daemon currently requires Unix domain sockets")
+}
+
+#[cfg(unix)]
+async fn daemon_start(
+    repo: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    offline: bool,
+) -> Result<()> {
+    let root = repository(repo.as_deref())?;
+    let socket = socket_path(&root);
+    if UnixStream::connect(&socket).await.is_ok() {
+        return Ok(());
+    }
+    if socket.exists() {
+        std::fs::remove_file(&socket)?;
+    }
+    let store = ModelStore::new(data_dir.as_deref())?;
+    let reference = select_reference(&store, Some(&root), None, offline)?;
+    let files = store.ensure(&reference, offline)?;
+    let runtime = runtime.unwrap_or(store.ensure_runtime()?);
+    ort::init_from(
+        runtime
+            .canonicalize()?
+            .to_str()
+            .context("runtime path is not UTF-8")?,
+    )
+    .with_name("den-daemon")
+    .commit()?;
+    let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
+    let pool = database::open(&root.join(".den/index.sqlite")).await?;
+    let listener = UnixListener::bind(&socket)?;
+    let state = std::sync::Arc::new(DaemonState {
+        model: std::sync::Arc::new(std::sync::Mutex::new(model)),
+        root,
+        pool,
+        reference: files.reference,
+        tokenizer: files.tokenizer,
+    });
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (activity_tx, mut activity_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut idle_deadline = Instant::now() + Duration::from_secs(30 * 60);
+    loop {
+        let idle_wait = idle_deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            result = listener.accept() => {
+                let (stream, _) = result?;
+                let state = state.clone();
+                let shutdown_tx = shutdown_tx.clone();
+                let activity_tx = activity_tx.clone();
+                let _ = handle_daemon(stream, state, shutdown_tx, activity_tx).await;
+            }
+            Some(()) = shutdown_rx.recv() => break,
+            Some(()) = activity_rx.recv() => {
+                idle_deadline = Instant::now() + Duration::from_secs(30 * 60);
+            }
+            _ = tokio::time::sleep(idle_wait) => break,
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn daemon_send(repo: Option<PathBuf>, request: DaemonRequest<'_>) -> Result<()> {
+    let root = repository(repo.as_deref())?;
+    let socket = socket_path(&root);
+    let mut stream = UnixStream::connect(&socket).await?;
+    stream
+        .write_all(serde_json::to_string(&request)?.as_bytes())
+        .await?;
+    stream.write_all(b"\n").await?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response).await?;
+    if request.method == "shutdown" {
+        for _ in 0..100 {
+            if UnixStream::connect(&socket).await.is_err() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        anyhow::bail!(
+            "daemon acknowledged shutdown but socket remained ready at {}",
+            socket.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn handle_daemon(
+    stream: UnixStream,
+    state: std::sync::Arc<DaemonState>,
+    shutdown_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    activity_tx: tokio::sync::mpsc::UnboundedSender<()>,
+) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(reader).read_line(&mut line).await?;
+    let request: DaemonRequestOwned = serde_json::from_str(&line)?;
+    let _ = activity_tx.send(());
+    if request.method == "shutdown" {
+        writer.write_all(b"{\"status\":\"stopping\"}\n").await?;
+        let _ = shutdown_tx.send(());
+        return Ok(());
+    }
+    if request.method == "index" {
+        let options = den::index::Options {
+            repo: Some(state.root.clone()),
+            staged: request.staged,
+            all: request.all,
+            json: request.json,
+            data_dir: None,
+            runtime: None,
+            offline: request.offline,
+            threads: usize::from(request.threads),
+            chunk_tokens: usize::from(request.chunk_tokens),
+            overlap: usize::from(request.overlap),
+        };
+        let encoder = Box::new(DaemonEncoder {
+            model: state.model.clone(),
+        });
+        let summary = den::index::run_with_encoder(
+            options,
+            state.root.clone(),
+            state.pool.clone(),
+            state.reference.clone(),
+            state.tokenizer.clone(),
+            encoder,
+        )
+        .await?;
+        let output = serde_json::to_string(&IndexResponse { summary })?;
+        writer.write_all(output.as_bytes()).await?;
+        writer.write_all(b"\n").await?;
+        return Ok(());
+    }
+    let embedding = state.model.lock().unwrap().embed(&request.query)?;
+    let candidates = database::nearest(
+        &state.pool,
+        &embedding.vector,
+        request.limit.saturating_mul(8).clamp(request.limit, 4096),
+    )
+    .await?;
+    let mut response = SearchResponse {
+        query: request.query,
+        mode: "semantic".to_owned(),
+        results: Vec::new(),
+        stale_paths: Vec::new(),
+    };
+    for candidate in candidates {
+        if request
+            .path
+            .as_ref()
+            .is_some_and(|p| !candidate.path.starts_with(p))
+        {
+            continue;
+        }
+        match database::read_candidate(&state.root, &candidate) {
+            Ok(text) => response.results.push(SearchResult { candidate, text }),
+            Err(_) => response.stale_paths.push(candidate.path),
+        }
+        if response.results.len() >= request.limit {
+            break;
+        }
+    }
+    response.stale_paths.sort();
+    response.stale_paths.dedup();
+    let output = serde_json::to_string(&response)?;
+    writer.write_all(output.as_bytes()).await?;
+    writer.write_all(b"\n").await?;
+    Ok(())
+}
+
+struct DaemonState {
+    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
+    root: PathBuf,
+    pool: sqlx::SqlitePool,
+    reference: den::models::ModelRef,
+    tokenizer: PathBuf,
+}
+
+struct DaemonEncoder {
+    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
+}
+
+impl den::index::Encoder for DaemonEncoder {
+    fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
+        self.model
+            .lock()
+            .unwrap()
+            .embed(text)
+            .map(|result| result.vector)
+    }
+}
+
+fn socket_path(root: &Path) -> PathBuf {
+    root.join(".den/daemon.sock")
+}
+
+fn print_response(response: &SearchResponse, json: bool) {
+    if json {
+        println!("{}", serde_json::to_string_pretty(response).unwrap());
+        return;
+    }
+    for (index, result) in response.results.iter().enumerate() {
+        println!(
+            "{}. {}:{}:{} distance={:.4}\n{}\n",
+            index + 1,
+            result.candidate.path,
+            result.candidate.start_line,
+            result.candidate.start_column,
+            result.candidate.distance,
+            result.text
+        );
+    }
+    if !response.stale_paths.is_empty() {
+        eprintln!(
+            "warning: {} stale result(s) were filtered; run `den index`",
+            response.stale_paths.len()
+        );
+    }
+    if response.results.is_empty() {
+        println!("No semantic matches.");
+    }
+}
+
+#[cfg(not(feature = "bekko"))]
+async fn search(_: SearchArgs) -> Result<()> {
+    anyhow::bail!("search requires building den with the bekko feature")
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SearchResponse {
+    query: String,
+    mode: String,
+    results: Vec<SearchResult>,
+    stale_paths: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonRequest<'a> {
+    method: &'a str,
+    query: &'a str,
+    limit: usize,
+    path: Option<String>,
+    json: bool,
+    staged: bool,
+    all: bool,
+    offline: bool,
+    threads: u16,
+    chunk_tokens: u16,
+    overlap: u16,
+}
+
+#[derive(Debug, Deserialize)]
+struct DaemonRequestOwned {
+    method: String,
+    query: String,
+    limit: usize,
+    path: Option<String>,
+    #[allow(dead_code)]
+    json: bool,
+    #[serde(default)]
+    staged: bool,
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    offline: bool,
+    #[serde(default = "default_threads")]
+    threads: u16,
+    #[serde(default = "default_chunk_tokens")]
+    chunk_tokens: u16,
+    #[serde(default = "default_overlap")]
+    overlap: u16,
+}
+
+fn default_threads() -> u16 {
+    1
+}
+fn default_chunk_tokens() -> u16 {
+    480
+}
+fn default_overlap() -> u16 {
+    32
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct IndexResponse {
+    summary: den::index::Summary,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SearchResult {
+    #[serde(flatten)]
+    candidate: database::Candidate,
+    text: String,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("den: {error:#}");
+            ExitCode::FAILURE
+        }
     }
 }
 
 fn placeholder(command: &str, arguments: String) {
     eprintln!("den: `{command}` is not implemented yet");
     eprintln!("parsed arguments: {arguments}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn open_is_not_a_supported_command() {
+        assert!(Cli::try_parse_from(["den", "open", "decisions.md"]).is_err());
+    }
 }

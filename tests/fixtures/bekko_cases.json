@@ -1,0 +1,10 @@
+[
+  {"query": "知识库的索引删除后，原始文档还在吗？真正的数据源是什么？", "expected_heading": "D-001: Git is authoritative"},
+  {"query": "旧文档没有 frontmatter，应该用什么规则决定是否索引？", "expected_heading": "D-002: Tracking uses a Git attribute"},
+  {"query": "提交之前只能索引暂存内容，不能读尚未暂存的工作区修改。", "expected_heading": "D-003: The commit hook indexes staged content"},
+  {"query": "如何配置工具，允许读取环境变量吗？", "expected_heading": "D-004: CLI flags are the configuration interface"},
+  {"query": "谁来决定文档矛盾、过时和删除，是否自动清理？", "expected_heading": "D-005: Human judgment controls document lifecycle"},
+  {"query": "如何用项目自己的文档证明检索能力？", "expected_heading": "D-006: Self-verification requirement"},
+  {"query": "Why is there no command to open or read a file?", "expected_heading": "D-007: File reading is outside den's scope"},
+  {"query": "What happens when the pre-commit index update fails?", "expected_heading": "D-003: The commit hook indexes staged content"}
+]
