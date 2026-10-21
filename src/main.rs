@@ -5,6 +5,11 @@ use den::{
     models::{select_reference, ModelStore},
     source::repository,
 };
+#[cfg(unix)]
+use interprocess::local_socket::{
+    tokio::{prelude::*, Stream as LocalSocketStream},
+    GenericFilePath, ListenerOptions, ToFsName,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -12,10 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(unix)]
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -165,7 +167,7 @@ struct IndexArgs {
     threads: u16,
 
     /// Maximum content tokens per chunk, excluding model special tokens.
-    #[arg(long, default_value_t = 480, value_parser = clap::value_parser!(u16).range(8..=510))]
+    #[arg(long, default_value_t = 240, value_parser = clap::value_parser!(u16).range(8..=510))]
     chunk_tokens: u16,
 
     /// Target overlap budget for adjacent chunks; must be below min(256, chunk-tokens).
@@ -411,7 +413,7 @@ async fn search(args: SearchArgs) -> Result<()> {
 
 #[cfg(unix)]
 async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
-    let mut stream = UnixStream::connect(socket).await?;
+    let mut stream = LocalSocketStream::connect(socket_name(socket)?).await?;
     let request = DaemonRequest {
         method: "search",
         query: &args.query,
@@ -422,7 +424,7 @@ async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
         all: false,
         offline: args.offline,
         threads: args.threads,
-        chunk_tokens: 480,
+        chunk_tokens: 240,
         overlap: 32,
     };
     stream
@@ -441,7 +443,7 @@ async fn try_daemon_index(
     socket: &Path,
     request: &DaemonRequest<'_>,
 ) -> Result<den::index::Summary> {
-    let mut stream = UnixStream::connect(socket).await?;
+    let mut stream = LocalSocketStream::connect(socket_name(socket)?).await?;
     stream
         .write_all(serde_json::to_string(request)?.as_bytes())
         .await?;
@@ -479,7 +481,7 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
                     all: false,
                     offline: false,
                     threads: 1,
-                    chunk_tokens: 480,
+                    chunk_tokens: 240,
                     overlap: 32,
                 },
             )
@@ -487,7 +489,7 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
         }
         DaemonCommand::Status { repo } => {
             let root = repository(repo.as_deref())?;
-            UnixStream::connect(socket_path(&root))
+            LocalSocketStream::connect(socket_name(&socket_path(&root))?)
                 .await
                 .context("daemon is not running")?;
             println!("ready");
@@ -510,7 +512,10 @@ async fn daemon_start(
 ) -> Result<()> {
     let root = repository(repo.as_deref())?;
     let socket = socket_path(&root);
-    if UnixStream::connect(&socket).await.is_ok() {
+    if LocalSocketStream::connect(socket_name(&socket)?)
+        .await
+        .is_ok()
+    {
         return Ok(());
     }
     if socket.exists() {
@@ -530,7 +535,10 @@ async fn daemon_start(
     .commit()?;
     let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
     let pool = database::open(&root.join(".den/index.sqlite")).await?;
-    let listener = UnixListener::bind(&socket)?;
+    let listener = ListenerOptions::new()
+        .name(socket_name(&socket)?)
+        .try_overwrite(true)
+        .create_tokio()?;
     let state = std::sync::Arc::new(DaemonState {
         model: std::sync::Arc::new(std::sync::Mutex::new(model)),
         root,
@@ -545,7 +553,7 @@ async fn daemon_start(
         let idle_wait = idle_deadline.saturating_duration_since(Instant::now());
         tokio::select! {
             result = listener.accept() => {
-                let (stream, _) = result?;
+                let stream = result?;
                 let state = state.clone();
                 let shutdown_tx = shutdown_tx.clone();
                 let activity_tx = activity_tx.clone();
@@ -566,7 +574,7 @@ async fn daemon_start(
 async fn daemon_send(repo: Option<PathBuf>, request: DaemonRequest<'_>) -> Result<()> {
     let root = repository(repo.as_deref())?;
     let socket = socket_path(&root);
-    let mut stream = UnixStream::connect(&socket).await?;
+    let mut stream = LocalSocketStream::connect(socket_name(&socket)?).await?;
     stream
         .write_all(serde_json::to_string(&request)?.as_bytes())
         .await?;
@@ -575,7 +583,10 @@ async fn daemon_send(repo: Option<PathBuf>, request: DaemonRequest<'_>) -> Resul
     BufReader::new(stream).read_line(&mut response).await?;
     if request.method == "shutdown" {
         for _ in 0..100 {
-            if UnixStream::connect(&socket).await.is_err() {
+            if LocalSocketStream::connect(socket_name(&socket)?)
+                .await
+                .is_err()
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -590,12 +601,12 @@ async fn daemon_send(repo: Option<PathBuf>, request: DaemonRequest<'_>) -> Resul
 
 #[cfg(unix)]
 async fn handle_daemon(
-    stream: UnixStream,
+    stream: LocalSocketStream,
     state: std::sync::Arc<DaemonState>,
     shutdown_tx: tokio::sync::mpsc::UnboundedSender<()>,
     activity_tx: tokio::sync::mpsc::UnboundedSender<()>,
 ) -> Result<()> {
-    let (reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
     BufReader::new(reader).read_line(&mut line).await?;
     let request: DaemonRequestOwned = serde_json::from_str(&line)?;
@@ -698,6 +709,15 @@ fn socket_path(root: &Path) -> PathBuf {
     root.join(".den/daemon.sock")
 }
 
+#[cfg(unix)]
+fn socket_name(path: &Path) -> Result<interprocess::local_socket::Name<'static>> {
+    path.to_str()
+        .context("daemon socket path is not UTF-8")?
+        .to_owned()
+        .to_fs_name::<GenericFilePath>()
+        .context("create local socket name")
+}
+
 fn print_response(response: &SearchResponse, json: bool) {
     if json {
         println!("{}", serde_json::to_string_pretty(response).unwrap());
@@ -779,7 +799,7 @@ fn default_threads() -> u16 {
     1
 }
 fn default_chunk_tokens() -> u16 {
-    480
+    240
 }
 fn default_overlap() -> u16 {
     32
