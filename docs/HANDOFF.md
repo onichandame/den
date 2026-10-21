@@ -109,7 +109,6 @@ den install-hook
 den index
 den index --staged
 den search <query>
-den rebuild
 den status
 ```
 
@@ -118,7 +117,8 @@ semantics are fixed:
 
 - `index --staged` processes the staged Git snapshot.
 - `index` processes tracked knowledge files from the current checkout.
-- `rebuild` discards and recreates the local derivative index.
+- `index --all` discards the existing file/chunk decisions and recreates the
+  selected derivative content.
 - `search` works without requiring metadata.
 - `status` reports whether the index is present, its source revision, and
   whether it is stale relative to the current Git state.
@@ -278,7 +278,7 @@ The implementation is acceptable when all of the following are true:
 4. A staged deletion removes the document from the index.
 5. A failed index update prevents `git commit` from completing.
 6. Re-running the hook for the same staged tree is idempotent.
-7. Deleting the local index and running `den rebuild` restores search.
+7. Deleting the local index and running `den index --all` restores search.
 8. Search returns exact path and line context as well as semantic matches.
 9. The tool never automatically decides that a document is contradictory,
    obsolete, or safe to delete.

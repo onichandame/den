@@ -57,9 +57,6 @@ enum Command {
         command: DaemonCommand,
     },
 
-    /// Delete and rebuild the local derivative index from Git files.
-    Rebuild(RebuildArgs),
-
     /// Report local index state and whether it is stale relative to Git.
     Status(StatusArgs),
 }
@@ -74,8 +71,6 @@ enum DaemonCommand {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         runtime: Option<PathBuf>,
-        #[arg(long)]
-        offline: bool,
         #[arg(long)]
         foreground: bool,
     },
@@ -93,9 +88,9 @@ enum DaemonCommand {
 
 #[derive(Debug, Subcommand)]
 enum ModelCommand {
-    /// Prepare Bekko assets; resolve HF's current commit only if no version is pinned.
+    /// Prepare the pinned Bekko assets.
     Fetch {
-        /// Exact HF commit hash; defaults to project pin, otherwise current main.
+        /// Exact HF commit hash for development overrides; defaults to the built-in pin.
         #[arg(long)]
         revision: Option<String>,
         /// Store model reference in this project's .den/model.json after success.
@@ -104,9 +99,6 @@ enum ModelCommand {
         /// Persistent den data root; defaults to $XDG_DATA_HOME/den on Linux.
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Require already-installed assets; never contact the network.
-        #[arg(long)]
-        offline: bool,
         /// Emit the portable model reference as JSON.
         #[arg(long)]
         json: bool,
@@ -158,10 +150,6 @@ struct IndexArgs {
     #[arg(long)]
     runtime: Option<PathBuf>,
 
-    /// Never download model files or resolve a remote model revision.
-    #[arg(long)]
-    offline: bool,
-
     /// CPU inference threads.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     threads: u16,
@@ -209,10 +197,6 @@ struct SearchArgs {
     #[arg(long)]
     runtime: Option<PathBuf>,
 
-    /// Never download model or runtime files.
-    #[arg(long)]
-    offline: bool,
-
     /// CPU inference threads.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
     threads: u16,
@@ -226,21 +210,6 @@ enum SearchMode {
     Lexical,
     /// Match conceptual similarity using embeddings.
     Semantic,
-}
-
-#[derive(Debug, Args)]
-struct RebuildArgs {
-    /// Repository root. Defaults to discovery from the current directory.
-    #[arg(long, value_name = "PATH")]
-    repo: Option<String>,
-
-    /// Keep the existing index if it is already present.
-    #[arg(long)]
-    no_delete: bool,
-
-    /// Print machine-readable JSON status.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -261,13 +230,12 @@ async fn run(cli: Cli) -> Result<()> {
                 revision,
                 project_dir,
                 data_dir,
-                offline,
                 json,
             } => {
                 let store = ModelStore::new(data_dir.as_deref())?;
                 let reference =
-                    select_reference(&store, project_dir.as_deref(), revision.as_deref(), offline)?;
-                let files = store.ensure(&reference, offline)?;
+                    select_reference(&store, project_dir.as_deref(), revision.as_deref())?;
+                let files = store.ensure(&reference)?;
                 if let Some(project) = project_dir {
                     files.reference.write(&project)?;
                 }
@@ -293,7 +261,7 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::InstallHook(args) => placeholder("install-hook", format!("{args:?}")),
+        Command::InstallHook(args) => install_hook(args)?,
         Command::Index(args) => {
             let json = args.json;
             let summary = index_via_daemon(args).await?;
@@ -310,10 +278,62 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Search(args) => search(args).await?,
         Command::Daemon { command } => daemon(command).await?,
-        Command::Rebuild(args) => placeholder("rebuild", format!("{args:?}")),
-        Command::Status(args) => placeholder("status", format!("{args:?}")),
+        Command::Status(args) => daemon_status(args.repo.map(PathBuf::from)).await?,
     }
     Ok(())
+}
+
+fn install_hook(args: InstallHookArgs) -> Result<()> {
+    let root = repository(args.repo.as_deref().map(Path::new))?;
+    let hook = root.join(".git/hooks/pre-commit");
+    let binary = std::env::current_exe()?;
+    let marker = "# den-managed-pre-commit-v1";
+    let binary = binary.to_string_lossy().replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\nset -eu\n{marker}\nexec '{binary}' index --staged --repo \"$(git rev-parse --show-toplevel)\"\n"
+    );
+    if hook.exists() {
+        let existing = std::fs::read_to_string(&hook).unwrap_or_default();
+        if existing.contains(marker) {
+            println!(
+                "den pre-commit hook is already installed at {}",
+                hook.display()
+            );
+        } else {
+            println!(
+                "Existing hook found at {}; add this script manually:\n\n{}",
+                hook.display(),
+                script
+            );
+        }
+        return Ok(());
+    }
+    std::fs::create_dir_all(hook.parent().context("missing hook parent")?)?;
+    std::fs::write(&hook, script)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&hook)?.permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hook, permissions)?;
+    }
+    println!("installed den pre-commit hook at {}", hook.display());
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn daemon_status(repo: Option<PathBuf>) -> Result<()> {
+    let root = repository(repo.as_deref())?;
+    LocalSocketStream::connect(socket_name(&socket_path(&root))?)
+        .await
+        .context("daemon is not running")?;
+    println!("ready");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn daemon_status(_: Option<PathBuf>) -> Result<()> {
+    anyhow::bail!("daemon currently requires Unix domain sockets")
 }
 
 #[cfg(feature = "bekko")]
@@ -327,7 +347,6 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
         json: args.json,
         staged: args.staged,
         all: args.all,
-        offline: args.offline,
         threads: args.threads,
         chunk_tokens: args.chunk_tokens,
         overlap: args.overlap,
@@ -348,9 +367,6 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
     }
     if let Some(runtime) = &args.runtime {
         command.args(["--runtime"]).arg(runtime);
-    }
-    if args.offline {
-        command.arg("--offline");
     }
     let _child = command.spawn().context("start den daemon")?;
     for _ in 0..600 {
@@ -394,9 +410,6 @@ async fn search(args: SearchArgs) -> Result<()> {
     if let Some(runtime) = &args.runtime {
         command.args(["--runtime"]).arg(runtime);
     }
-    if args.offline {
-        command.arg("--offline");
-    }
     let _child = command.spawn().context("start den daemon")?;
     // Model/session loading can take several seconds on the first request.
     for _ in 0..600 {
@@ -422,7 +435,6 @@ async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
         json: args.json,
         staged: false,
         all: false,
-        offline: args.offline,
         threads: args.threads,
         chunk_tokens: 240,
         overlap: 32,
@@ -465,9 +477,8 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
             repo,
             data_dir,
             runtime,
-            offline,
             ..
-        } => daemon_start(repo, data_dir, runtime, offline).await,
+        } => daemon_start(repo, data_dir, runtime).await,
         DaemonCommand::Stop { repo } => {
             daemon_send(
                 repo,
@@ -479,7 +490,6 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
                     json: false,
                     staged: false,
                     all: false,
-                    offline: false,
                     threads: 1,
                     chunk_tokens: 240,
                     overlap: 32,
@@ -487,14 +497,7 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
             )
             .await
         }
-        DaemonCommand::Status { repo } => {
-            let root = repository(repo.as_deref())?;
-            LocalSocketStream::connect(socket_name(&socket_path(&root))?)
-                .await
-                .context("daemon is not running")?;
-            println!("ready");
-            Ok(())
-        }
+        DaemonCommand::Status { repo } => daemon_status(repo).await,
     }
 }
 
@@ -508,7 +511,6 @@ async fn daemon_start(
     repo: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     runtime: Option<PathBuf>,
-    offline: bool,
 ) -> Result<()> {
     let root = repository(repo.as_deref())?;
     let socket = socket_path(&root);
@@ -522,9 +524,14 @@ async fn daemon_start(
         std::fs::remove_file(&socket)?;
     }
     let store = ModelStore::new(data_dir.as_deref())?;
-    let reference = select_reference(&store, Some(&root), None, offline)?;
-    let files = store.ensure(&reference, offline)?;
-    let runtime = runtime.unwrap_or(store.ensure_runtime()?);
+    let reference = select_reference(&store, Some(&root), None)?;
+    eprintln!("Preparing pinned model and tokenizer");
+    let files = store.ensure(&reference)?;
+    eprintln!("Preparing ONNX Runtime");
+    let runtime = match runtime {
+        Some(path) => path,
+        None => store.ensure_runtime()?,
+    };
     ort::init_from(
         runtime
             .canonicalize()?
@@ -533,6 +540,7 @@ async fn daemon_start(
     )
     .with_name("den-daemon")
     .commit()?;
+    eprintln!("Loading embedding model");
     let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
     let pool = database::open(&root.join(".den/index.sqlite")).await?;
     let listener = ListenerOptions::new()
@@ -624,7 +632,6 @@ async fn handle_daemon(
             json: request.json,
             data_dir: None,
             runtime: None,
-            offline: request.offline,
             threads: usize::from(request.threads),
             chunk_tokens: usize::from(request.chunk_tokens),
             overlap: usize::from(request.overlap),
@@ -767,7 +774,6 @@ struct DaemonRequest<'a> {
     json: bool,
     staged: bool,
     all: bool,
-    offline: bool,
     threads: u16,
     chunk_tokens: u16,
     overlap: u16,
@@ -785,8 +791,6 @@ struct DaemonRequestOwned {
     staged: bool,
     #[serde(default)]
     all: bool,
-    #[serde(default)]
-    offline: bool,
     #[serde(default = "default_threads")]
     threads: u16,
     #[serde(default = "default_chunk_tokens")]
@@ -826,11 +830,6 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn placeholder(command: &str, arguments: String) {
-    eprintln!("den: `{command}` is not implemented yet");
-    eprintln!("parsed arguments: {arguments}");
 }
 
 #[cfg(test)]

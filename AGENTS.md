@@ -28,7 +28,6 @@ den search <query>
 den daemon start
 den daemon stop
 den daemon status
-den rebuild
 den status
 den model fetch
 den model list

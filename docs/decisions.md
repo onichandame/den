@@ -79,7 +79,7 @@ Store downloaded assets under the user's persistent XDG data directory, with
 evictable cache. Project state must not contain machine-specific model paths.
 Verify complete downloads before publishing references. See `MODEL_STORAGE.md`.
 
-## D-010: SQLx and library-backed offline indexing
+## D-010: SQLx and library-backed indexing
 
 `den index` manages `.den/index.sqlite` through SQLx migrations and loads the
 statically linked sqlite-vec extension on every connection. The index stores

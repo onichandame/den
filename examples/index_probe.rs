@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let root = repository(args.repo.as_deref())?;
     let reference = ModelRef::read(&root)?.context("project model pin missing")?;
-    let files = ModelStore::new(args.data_dir.as_deref())?.ensure(&reference, true)?;
+    let files = ModelStore::new(args.data_dir.as_deref())?.ensure(&reference)?;
     let runtime = args.runtime.canonicalize()?;
     ort::init_from(runtime.to_str().context("runtime path must be UTF-8")?).commit()?;
     let mut model = Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;

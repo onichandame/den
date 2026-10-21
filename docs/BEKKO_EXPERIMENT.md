@@ -3,8 +3,8 @@
 ## Scope
 
 This prototype validates local inference using Bekko a8m and ONNX Runtime.
-It is separate from `den search`, which remains a placeholder. It does not
-implement Git tracking, staged indexing, lexical search, or persistent indexes.
+It is separate from the main `den search` command, but shares the same model
+storage and pinned revision implementation.
 
 Source model: `hotchpotch/bekko-embedding-v1-a8m`, pinned revision
 `c721113d59a1d91b447450324f51c4b3332c924a`.
@@ -36,8 +36,8 @@ cargo run --release --features bekko --example bekko -- \
 
 Repeat `--document` to add distractor documents. Use `--json` for JSON stdout.
 All paths, CPU threads, token limits, and output dimensions are CLI arguments.
-`--offline` requires an already prepared model. Explicit `--model` and
-`--tokenizer` paths remain available for experiments without HF downloads.
+Explicit `--model` and `--tokenizer` paths remain available for experiments
+without HF downloads.
 Use `--help` for the complete interface.
 
 ## Encoding contract

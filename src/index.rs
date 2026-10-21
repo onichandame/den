@@ -1,4 +1,4 @@
-//! Incremental offline indexing: frozen sources -> chunks -> vectors -> transaction.
+//! Incremental indexing: frozen sources -> chunks -> vectors -> transaction.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -27,7 +27,6 @@ pub struct Options {
     pub json: bool,
     pub data_dir: Option<PathBuf>,
     pub runtime: Option<PathBuf>,
-    pub offline: bool,
     pub threads: usize,
     pub chunk_tokens: usize,
     pub overlap: usize,
@@ -150,13 +149,13 @@ pub async fn run(options: Options) -> Result<Summary> {
         progress.stage("Freezing selected Git sources");
         let snapshot = Snapshot::capture(&root, options.staged)?;
         let store = ModelStore::new(options.data_dir.as_deref())?;
-        let reference = select_reference(&store, Some(&root), None, options.offline)?;
+        let reference = select_reference(&store, Some(&root), None)?;
         let pipeline = Pipeline::new(reference.clone(), options.chunk_tokens, options.overlap);
         // Reuse unchanged files without downloading, loading or tokenizing a model.
         let needs_chunking = needs_chunker(&pool, &snapshot, &pipeline, options.all).await?;
         let chunker = if needs_chunking {
             progress.stage("Verifying model and tokenizer artifacts");
-            let files = store.ensure(&reference, options.offline)?;
+            let files = store.ensure(&reference)?;
             Some(Chunker::from_file(
                 &files.tokenizer,
                 options.chunk_tokens,
@@ -177,7 +176,7 @@ pub async fn run(options: Options) -> Result<Summary> {
                 ort::init_from(runtime.to_str().context("runtime path must be UTF-8")?)
                     .with_name("den-index")
                     .commit()?;
-                let files = store.ensure(&reference, true)?;
+                let files = store.ensure(&reference)?;
                 Ok(Box::new(crate::embedding::Bekko::load(
                     &files.model,
                     &files.tokenizer,

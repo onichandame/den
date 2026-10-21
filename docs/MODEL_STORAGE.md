@@ -9,12 +9,11 @@ artifact and encoding contract before use.
 
 ```sh
 cargo run -- model fetch --project-dir . --json
-cargo run -- model fetch --project-dir . --offline
 cargo run -- model list --json
 ```
 
-With no project pin or explicit revision, fetch resolves the current remote
-commit once. After all files are verified, it writes `.den/model.json`:
+With no project pin or explicit revision, fetch uses the built-in pinned commit.
+After all files are verified, it writes `.den/model.json`:
 
 ```json
 {
@@ -23,11 +22,10 @@ commit once. After all files are verified, it writes `.den/model.json`:
 }
 ```
 
-Subsequent fetches reuse this commit. To deliberately change it, pass
-`--revision <full-commit-sha>`. There is no implicit update to `main`. Omitting
-`--project-dir` prepares assets without writing a project reference. The Bekko
-example defaults its project directory to `.`. `--offline` never resolves
-`main` and requires a project pin or explicit SHA plus complete installed files.
+Subsequent fetches reuse this commit. To deliberately change it for development,
+pass `--revision <full-commit-sha>`. Omitting `--project-dir` prepares assets
+without writing a project reference. The Bekko example defaults its project
+directory to `.`.
 
 ## Locations And Integrity
 
@@ -61,13 +59,12 @@ The API endpoint is explicit and public downloads use no HF token or HF
 environment configuration. Standard transport proxy behavior is retained.
 
 Executable tests cover exact-SHA request paths, resuming a partial download,
-offline lookup, concurrent preparation, portable references and same-length
-file corruption. The ignored live test resolves the actual HF commit and
-downloads the small pooling configuration file. On 2026-10-20 a full model
-fetch passed remote SHA-256 verification for 164,462,521 bytes of weights and
-tokenizer data. Offline ONNX inference then passed against this project's
-documents using the recorded commit. These checks establish the download and
-retention path, not the still-placeholder search/index backend.
+concurrent preparation, portable references and same-length file corruption.
+The ignored live test resolves the actual HF commit and downloads the small
+pooling configuration file. A full model fetch passed remote SHA-256
+verification for 164,462,521 bytes of weights and tokenizer data. ONNX
+inference then passed against this project's documents using the recorded
+commit. These checks establish the download and retention path.
 
 ```sh
 cargo test --all-targets --features bekko

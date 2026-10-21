@@ -35,12 +35,9 @@ struct Args {
     /// Project holding the portable model reference.
     #[arg(long, default_value = ".")]
     project_dir: PathBuf,
-    /// Exact HF commit; otherwise use project pin, or resolve current main once.
+    /// Exact HF commit development override; otherwise use project pin or the built-in pin.
     #[arg(long, conflicts_with = "model")]
     revision: Option<String>,
-    /// Never download; requires locally prepared model files.
-    #[arg(long)]
-    offline: bool,
     /// Markdown document to split at level-two headings; repeat for multiple files.
     #[arg(long, required = true)]
     document: Vec<PathBuf>,
@@ -172,13 +169,9 @@ fn run(args: Args) -> Result<()> {
         (Some(model), Some(tokenizer)) => (model.clone(), tokenizer.clone()),
         _ => {
             let store = ModelStore::new(args.data_dir.as_deref())?;
-            let reference = select_reference(
-                &store,
-                Some(&args.project_dir),
-                args.revision.as_deref(),
-                args.offline,
-            )?;
-            let files = store.ensure(&reference, args.offline)?;
+            let reference =
+                select_reference(&store, Some(&args.project_dir), args.revision.as_deref())?;
+            let files = store.ensure(&reference)?;
             files.reference.write(&args.project_dir)?;
             (files.model, files.tokenizer)
         }

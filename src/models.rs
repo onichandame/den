@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 const ORT_VERSION: &str = "1.22.0";
 
 pub const BEKKO: &str = "hotchpotch/bekko-embedding-v1-a8m";
+pub const DEFAULT_REVISION: &str = "c721113d59a1d91b447450324f51c4b3332c924a";
 const FILES: [&str; 2] = ["onnx/model.onnx", "tokenizer.json"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +257,7 @@ impl ModelStore {
             .join(format!("{}.json", reference.revision))
     }
 
-    pub fn ensure(&self, reference: &ModelRef, offline: bool) -> Result<ModelFiles> {
+    pub fn ensure(&self, reference: &ModelRef) -> Result<ModelFiles> {
         let reference = ModelRef::new(reference.model.clone(), reference.revision.clone())?;
         let lock_dir = self.root.join("models/locks").join(&reference.model);
         fs::create_dir_all(&lock_dir)?;
@@ -280,13 +281,6 @@ impl ModelStore {
                 serde_json::from_slice::<Manifest>(&bytes).context("invalid model manifest")?
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ensure!(
-                    !offline,
-                    "model {}@{} is not prepared; run den model fetch --revision {}",
-                    reference.model,
-                    reference.revision,
-                    reference.revision
-                );
                 let remote: RemoteInfo = self
                     .api()?
                     .repo(repo.clone())
@@ -343,27 +337,18 @@ impl ModelStore {
                     .all(|name| manifest.files.iter().any(|file| file.filename == *name)),
             "unexpected model file set"
         );
-        let api = if offline { None } else { Some(self.api()?) };
+        let api = self.api()?;
         let mut paths = Vec::new();
         for artifact in &manifest.files {
             ensure!(safe_relative(&artifact.filename), "invalid artifact path");
             let path = match cached.get(&artifact.filename) {
                 Some(path) => path,
                 None => {
-                    ensure!(
-                        !offline,
-                        "model artifact missing: {}; run den model fetch --revision {}",
-                        artifact.filename,
-                        reference.revision
-                    );
                     eprintln!(
                         "Downloading {}@{} {} ({} bytes)",
                         reference.model, reference.revision, artifact.filename, artifact.size
                     );
-                    api.as_ref()
-                        .context("download client missing")?
-                        .repo(repo.clone())
-                        .get(&artifact.filename)?
+                    api.repo(repo.clone()).get(&artifact.filename)?
                 }
             };
             verify(&path, artifact).with_context(|| {
@@ -484,10 +469,9 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn select_reference(
-    store: &ModelStore,
+    _store: &ModelStore,
     project: Option<&Path>,
     revision: Option<&str>,
-    offline: bool,
 ) -> Result<ModelRef> {
     if let Some(revision) = revision {
         return ModelRef::new(BEKKO.to_owned(), revision.to_owned());
@@ -497,10 +481,7 @@ pub fn select_reference(
             return Ok(reference);
         }
     }
-    if offline {
-        bail!("offline use requires --revision or an existing .den/model.json");
-    }
-    store.resolve_current()
+    ModelRef::new(BEKKO.to_owned(), DEFAULT_REVISION.to_owned())
 }
 
 #[cfg(test)]
@@ -527,12 +508,12 @@ mod tests {
         pinned.write(dir.path()).unwrap();
         // Even online mode must reuse the pin without resolving remote main.
         assert_eq!(
-            select_reference(&store, Some(dir.path()), None, false).unwrap(),
+            select_reference(&store, Some(dir.path()), None).unwrap(),
             pinned
         );
         let explicit = "b".repeat(40);
         assert_eq!(
-            select_reference(&store, Some(dir.path()), Some(&explicit), true)
+            select_reference(&store, Some(dir.path()), Some(&explicit))
                 .unwrap()
                 .revision,
             explicit
@@ -545,18 +526,6 @@ mod tests {
         assert!(ModelRef::new("../../escape".to_owned(), "a".repeat(40)).is_err());
         assert!(ModelRef::new(BEKKO.to_owned(), "main".to_owned()).is_err());
         assert!(!safe_relative("../model.onnx"));
-    }
-
-    #[test]
-    fn offline_missing_model_fails_without_network() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ModelStore::new(Some(dir.path())).unwrap();
-        let reference = ModelRef::new(BEKKO.to_owned(), "a".repeat(40)).unwrap();
-        assert!(store
-            .ensure(&reference, true)
-            .unwrap_err()
-            .to_string()
-            .contains("not prepared"));
     }
 
     #[test]
@@ -654,7 +623,7 @@ mod tests {
                 thread::spawn(move || {
                     let mut store = ModelStore::new(Some(&root)).unwrap();
                     store.endpoint = endpoint;
-                    store.ensure(&reference, false).unwrap()
+                    store.ensure(&reference).unwrap()
                 })
             })
             .collect();
@@ -666,8 +635,8 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 5);
         assert_eq!(results[0].model, results[1].model);
         let store = ModelStore::new(Some(dir.path())).unwrap();
-        store.ensure(&reference, true).unwrap();
+        store.ensure(&reference).unwrap();
         fs::write(&results[0].model, b"corrupt model bytes!").unwrap();
-        assert!(store.ensure(&reference, true).is_err());
+        assert!(store.ensure(&reference).is_err());
     }
 }
