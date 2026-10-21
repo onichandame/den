@@ -1,6 +1,16 @@
 # den
 
-`den` is a local semantic search index for Git tracked repository knowledge.
+*Tired of maintaining documentation in codebase? Me too!*
+
+`den` is a local semantic search engine for Git tracked repository knowledge.
+
+I believe that documents are doomed to rot. Current approach is all about better organization of docs, hoping that there is a golden rule to prevent the rot.
+
+I believe that documents are written to be found and read. Hence the problem is not how to ~~organize~~ them, but how to **find** them.
+
+`den` is a local search engine that help you find relevant docs with a simple `den search 'UI decisions'` query.
+
+*TBD: in future release you can use den to track the outdated docs by looking at query frequency.*
 
 ## Install
 
@@ -8,9 +18,9 @@
 curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | sh
 ```
 
-The installer puts the release binary in `$HOME/.local/bin`, checks the latest
-GitHub Release on repeat runs, and skips installation when the version matches.
+The installer puts the release binary in `$HOME/.local/bin`.
 Add that directory to `PATH` when the installer reports it is missing.
+Run the install command again to upgrade den.
 
 ## Quick start
 
@@ -34,8 +44,7 @@ default chunk limit is 240 tokens.
 
 ## Daemon and hook
 
-`search` and `index` share a per-repository worker which exits after 30 minutes
-without a request.
+`search` and `index` share a per-repository worker which exits after 30 minutes without a request.
 
 ```sh
 den daemon status
