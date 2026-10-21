@@ -24,7 +24,7 @@ Run the install command again to upgrade den.
 
 ## Quick start
 
-Mark knowledge files with the `den-knowledge` Git attribute, then run:
+Mark knowledge files with the `den-knowledge` Git attribute in `.gitattributes`:
 
 ```gitattributes
 AGENTS.md den-knowledge
