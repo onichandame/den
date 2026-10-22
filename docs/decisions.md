@@ -91,3 +91,15 @@ Indexing freezes the selected worktree or staged Git snapshot before chunking,
 revalidates it before commit, and publishes changes in one transaction. A
 failed encode or changed source leaves the prior index queryable. Progress is
 interactive for humans and disabled for JSON output.
+
+## D-011: Search ranks files and groups matching passages
+
+Chunk embeddings remain the retrieval unit, but result limits count files.
+A file ranks by its best valid chunk distance, never the sum of its hits.
+The default is ten files and up to three passages per file. Select passages
+by relevance, merge overlapping or touching byte ranges, and display them in
+source order with exact positions and hashes. Do not include text across gaps.
+JSON and terminal output use the same grouping. Expand candidate retrieval
+when filtering or repeated files leave too few results; warn if the 4096-hit
+ceiling prevents filling the requested file count. Search is semantic only;
+lexical and hybrid placeholders are not exposed.

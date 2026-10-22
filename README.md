@@ -61,8 +61,17 @@ Versions below `1.0.0` are beta and do not promise forward compatibility.
 
 `den index --staged` reads staged blobs; ordinary `index` reads the working
 copies of tracked files. `--all` forces rebuilding the selected content.
-`search --json` returns full chunks and exact source locations. Modified
-source hashes are filtered from results with a request to re-index.
+Search returns ranked files, with matching passages grouped under each path.
+`--limit 10` limits files; `--max-passages 3` limits passages per file.
+Files rank by their best matching passage, not by the number of chunks.
+Passages appear in source order and overlapping hits are merged without
+repeating text. `search --json` returns the same file groups, passage text,
+hashes, and exact source locations. Modified source hashes are filtered from
+results with a request to re-index. Search currently supports semantic
+retrieval only; there is no `--mode` flag.
+
+After upgrading from a version with flat search results, stop the old worker
+with `den daemon stop` before searching. No index rebuild is required.
 
 Model and runtime files persist in the platform user data directory
 (`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux). `--data-dir` overrides

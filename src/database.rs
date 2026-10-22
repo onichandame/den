@@ -124,6 +124,11 @@ pub async fn nearest(pool: &SqlitePool, vector: &[f32], limit: usize) -> Result<
 /// Read and validate one source buffer before extracting a candidate's text.
 /// A stale hit is represented explicitly so search can warn and fetch more.
 pub fn read_candidate(root: &Path, candidate: &Candidate) -> Result<String> {
+    let source = read_source(root, candidate)?;
+    extract_candidate(&source, candidate).map(str::to_owned)
+}
+
+pub fn read_source(root: &Path, candidate: &Candidate) -> Result<String> {
     use crate::source::hash;
     use std::path::Component;
     ensure!(
@@ -142,7 +147,11 @@ pub fn read_candidate(root: &Path, candidate: &Candidate) -> Result<String> {
         hash(&bytes) == candidate.file_hash,
         "source changed; rerun den index"
     );
-    let text = std::str::from_utf8(&bytes)?;
+    Ok(String::from_utf8(bytes)?)
+}
+
+pub fn extract_candidate<'a>(text: &'a str, candidate: &Candidate) -> Result<&'a str> {
+    use crate::source::hash;
     let part = text
         .get(candidate.start_byte..candidate.end_byte)
         .context("invalid source offsets; rerun den index")?;
@@ -150,7 +159,7 @@ pub fn read_candidate(root: &Path, candidate: &Candidate) -> Result<String> {
         hash(part.as_bytes()) == candidate.chunk_hash,
         "chunk hash mismatch; rerun den index"
     );
-    Ok(part.to_owned())
+    Ok(part)
 }
 
 #[cfg(test)]

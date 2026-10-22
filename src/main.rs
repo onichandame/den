@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
+use den::search::Response as SearchResponse;
 use den::{
     database,
     models::{select_reference, ModelStore},
@@ -165,21 +166,21 @@ struct IndexArgs {
 
 #[derive(Debug, Args)]
 struct SearchArgs {
-    /// Natural-language or exact-text query.
+    /// Query to match by semantic similarity.
     #[arg(value_name = "QUERY", required = true)]
     query: String,
 
-    /// Maximum number of ranked results to return.
-    #[arg(short = 'n', long, default_value_t = 10, value_name = "COUNT")]
+    /// Maximum number of ranked files to return (1..4096).
+    #[arg(short = 'n', long, default_value_t = 10, value_name = "COUNT", value_parser = parse_file_limit)]
     limit: usize,
+
+    /// Maximum non-overlapping passages per file.
+    #[arg(long, default_value_t = 3, value_parser = parse_file_limit)]
+    max_passages: usize,
 
     /// Restrict the search to a repository-relative path prefix.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
-
-    /// Select the retrieval signal. Only semantic is implemented initially.
-    #[arg(long, value_enum, default_value_t = SearchMode::Semantic)]
-    mode: SearchMode,
 
     /// Print machine-readable JSON results.
     #[arg(long)]
@@ -202,14 +203,12 @@ struct SearchArgs {
     threads: u16,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum SearchMode {
-    /// Combine lexical and semantic ranking.
-    Hybrid,
-    /// Match exact terms, paths, identifiers, and formulas.
-    Lexical,
-    /// Match conceptual similarity using embeddings.
-    Semantic,
+fn parse_file_limit(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=4096).contains(n))
+        .ok_or_else(|| "expected a count between 1 and 4096".to_owned())
 }
 
 #[derive(Debug, Args)]
@@ -343,6 +342,7 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
         method: "index",
         query: "",
         limit: 0,
+        max_passages: 3,
         path: None,
         json: args.json,
         staged: args.staged,
@@ -388,9 +388,6 @@ async fn index_via_daemon(_: IndexArgs) -> Result<den::index::Summary> {
 
 #[cfg(feature = "bekko")]
 async fn search(args: SearchArgs) -> Result<()> {
-    if !matches!(args.mode, SearchMode::Semantic) {
-        anyhow::bail!("search mode is not implemented; use --mode semantic");
-    }
     let root = repository(args.repo.as_deref())?;
     let socket = socket_path(&root);
     if try_daemon_search(&socket, &args).await.is_ok() {
@@ -431,6 +428,7 @@ async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
         method: "search",
         query: &args.query,
         limit: args.limit,
+        max_passages: args.max_passages,
         path: args.path.clone(),
         json: args.json,
         staged: false,
@@ -486,6 +484,7 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
                     method: "shutdown",
                     query: "",
                     limit: 0,
+                    max_passages: 3,
                     path: None,
                     json: false,
                     staged: false,
@@ -654,36 +653,16 @@ async fn handle_daemon(
         return Ok(());
     }
     let embedding = state.model.lock().unwrap().embed(&request.query)?;
-    let candidates = database::nearest(
+    let response = den::search::search(
         &state.pool,
+        &state.root,
+        request.query,
         &embedding.vector,
-        request.limit.saturating_mul(8).clamp(request.limit, 4096),
+        request.limit,
+        request.max_passages,
+        request.path.as_deref(),
     )
     .await?;
-    let mut response = SearchResponse {
-        query: request.query,
-        mode: "semantic".to_owned(),
-        results: Vec::new(),
-        stale_paths: Vec::new(),
-    };
-    for candidate in candidates {
-        if request
-            .path
-            .as_ref()
-            .is_some_and(|p| !candidate.path.starts_with(p))
-        {
-            continue;
-        }
-        match database::read_candidate(&state.root, &candidate) {
-            Ok(text) => response.results.push(SearchResult { candidate, text }),
-            Err(_) => response.stale_paths.push(candidate.path),
-        }
-        if response.results.len() >= request.limit {
-            break;
-        }
-    }
-    response.stale_paths.sort();
-    response.stale_paths.dedup();
     let output = serde_json::to_string(&response)?;
     writer.write_all(output.as_bytes()).await?;
     writer.write_all(b"\n").await?;
@@ -732,14 +711,25 @@ fn print_response(response: &SearchResponse, json: bool) {
     }
     for (index, result) in response.results.iter().enumerate() {
         println!(
-            "{}. {}:{}:{} distance={:.4}\n{}\n",
+            "{}. {}  distance={:.4}  passages={}\n",
             index + 1,
-            result.candidate.path,
-            result.candidate.start_line,
-            result.candidate.start_column,
-            result.candidate.distance,
-            result.text
+            result.path,
+            result.distance,
+            result.passages.len()
         );
+        for passage in &result.passages {
+            println!(
+                "   -- L{}:{}-L{}:{} --\n{}\n",
+                passage.candidate.start_line,
+                passage.candidate.start_column,
+                passage.candidate.end_line,
+                passage.candidate.end_column,
+                passage.text
+            );
+        }
+    }
+    if response.candidate_limit_reached {
+        eprintln!("warning: candidate limit reached before enough matching files were found");
     }
     if !response.stale_paths.is_empty() {
         eprintln!(
@@ -757,19 +747,12 @@ async fn search(_: SearchArgs) -> Result<()> {
     anyhow::bail!("search requires building den with the bekko feature")
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SearchResponse {
-    query: String,
-    mode: String,
-    results: Vec<SearchResult>,
-    stale_paths: Vec<String>,
-}
-
 #[derive(Debug, Serialize)]
 struct DaemonRequest<'a> {
     method: &'a str,
     query: &'a str,
     limit: usize,
+    max_passages: usize,
     path: Option<String>,
     json: bool,
     staged: bool,
@@ -784,6 +767,8 @@ struct DaemonRequestOwned {
     method: String,
     query: String,
     limit: usize,
+    #[serde(default = "default_max_passages")]
+    max_passages: usize,
     path: Option<String>,
     #[allow(dead_code)]
     json: bool,
@@ -802,6 +787,9 @@ struct DaemonRequestOwned {
 fn default_threads() -> u16 {
     1
 }
+fn default_max_passages() -> usize {
+    3
+}
 fn default_chunk_tokens() -> u16 {
     240
 }
@@ -812,13 +800,6 @@ fn default_overlap() -> u16 {
 #[derive(Debug, Serialize, Deserialize)]
 struct IndexResponse {
     summary: den::index::Summary,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SearchResult {
-    #[serde(flatten)]
-    candidate: database::Candidate,
-    text: String,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -845,5 +826,12 @@ mod tests {
     #[test]
     fn open_is_not_a_supported_command() {
         assert!(Cli::try_parse_from(["den", "open", "decisions.md"]).is_err());
+    }
+
+    #[test]
+    fn search_has_file_limits_and_no_placeholder_modes() {
+        assert!(Cli::try_parse_from(["den", "search", "test", "--mode", "lexical"]).is_err());
+        assert!(Cli::try_parse_from(["den", "search", "test", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["den", "search", "test", "--max-passages", "2"]).is_ok());
     }
 }
