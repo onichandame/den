@@ -70,6 +70,13 @@ hashes, and exact source locations. Modified source hashes are filtered from
 results with a request to re-index. Search currently supports semantic
 retrieval only; there is no `--mode` flag.
 
+Markdown passages include the document's first H1 title (when present) and
+heading paths for the sections covered by the passage. Existing ATX and Setext
+headings are recognized without frontmatter or a required heading hierarchy.
+Unstructured documents remain searchable. These labels provide source context,
+not an assessment of whether the content is current; introductory notices are
+not automatically included. This feature does not require re-indexing.
+
 After upgrading from a version with flat search results, stop the old worker
 with `den daemon stop` before searching. No index rebuild is required.
 

@@ -103,3 +103,12 @@ JSON and terminal output use the same grouping. Expand candidate retrieval
 when filtering or repeated files leave too few results; warn if the 4096-hit
 ceiling prevents filling the requested file count. Search is semantic only;
 lexical and hybrid placeholders are not exposed.
+
+## D-012: Markdown headings provide optional search context
+
+At search time, parse the hash-validated source to attach its first H1 title
+and section paths to each passage. A passage crossing headings reports each
+covered section. Standard Markdown parsing excludes code-block pseudo-headings
+and recognizes Setext headings and inline formatting. Missing titles or heading
+levels require no document changes. Do not infer freshness or copy introductory
+notices into excerpts. No database migration or index rebuild is needed.

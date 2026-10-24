@@ -718,6 +718,12 @@ fn print_response(response: &SearchResponse, json: bool) {
             result.passages.len()
         );
         for passage in &result.passages {
+            if let Some(title) = &passage.document_title {
+                println!("   Title: {title}");
+            }
+            for path in &passage.section_paths {
+                println!("   Section: {}", path.join(" > "));
+            }
             println!(
                 "   -- L{}:{}-L{}:{} --\n{}\n",
                 passage.candidate.start_line,

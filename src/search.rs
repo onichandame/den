@@ -9,6 +9,10 @@ pub struct Passage {
     #[serde(flatten)]
     pub candidate: Candidate,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section_paths: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,6 +86,11 @@ fn aggregate(
             }
         };
         let file_hash = hits[0].file_hash.clone();
+        let outline = if crate::chunking::route(&path) == "markdown" {
+            crate::markdown::Outline::parse(&source)
+        } else {
+            crate::markdown::Outline::default()
+        };
         let mut selected: Vec<Candidate> = Vec::new();
         for hit in hits {
             if hit.file_hash != file_hash || database::extract_candidate(&source, &hit).is_err() {
@@ -128,7 +137,12 @@ fn aggregate(
             .map(|mut candidate| {
                 let text = source[candidate.start_byte..candidate.end_byte].to_owned();
                 candidate.chunk_hash = crate::source::hash(text.as_bytes());
-                Passage { candidate, text }
+                Passage {
+                    document_title: outline.title.clone(),
+                    section_paths: outline.paths(candidate.start_byte, candidate.end_byte),
+                    candidate,
+                    text,
+                }
             })
             .collect();
         results.push(FileResult {
@@ -155,6 +169,34 @@ fn aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_decision_excerpt_has_title_and_heading_context() {
+        let source = include_str!("../docs/decisions.md");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let start = source.find("Den may return search results").unwrap();
+        let end = source[start..].find("\n\n##").unwrap() + start;
+        let mut candidate = hit("docs/decisions.md", source, start, end, 0.1);
+        candidate.start_line = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
+        candidate.end_line =
+            candidate.start_line + source[start..end].bytes().filter(|b| *b == b'\n').count();
+        let response = aggregate(root, vec![candidate], 1, 3, None);
+        let passage = &response.results[0].passages[0];
+        assert_eq!(passage.document_title.as_deref(), Some("den Decisions"));
+        assert_eq!(
+            passage.section_paths,
+            vec![vec![
+                "den Decisions",
+                "D-005: Human judgment controls document lifecycle"
+            ]]
+        );
+        assert_eq!(passage.text, &source[start..end]);
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            json["results"][0]["passages"][0]["section_paths"][0][1],
+            "D-005: Human judgment controls document lifecycle"
+        );
+    }
 
     #[tokio::test]
     async fn retrieval_expands_past_one_dominating_file() {
