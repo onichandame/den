@@ -517,7 +517,6 @@ mod tests {
     fn passage(distance: f64, line: usize, text: &str) -> Passage {
         Passage {
             candidate: Candidate {
-                allow_crlf: false,
                 path: "docs/a.md".into(),
                 file_hash: String::new(),
                 chunk_hash: String::new(),

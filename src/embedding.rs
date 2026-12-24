@@ -1,14 +1,25 @@
-//! Bekko ONNX prototype. Model and runtime files are supplied by the caller.
+//! One CPU session for Bekko inference. Each call owns its input and output tensors.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    ptr::{self, NonNull},
+    sync::Arc,
+};
 
 use anyhow::{bail, ensure, Context, Result};
-use ort::{session::Session, value::Tensor};
-use tokenizers::{Tokenizer, TruncationParams};
+use ort::{
+    session::Session,
+    value::{DynValue, Tensor},
+    AsPointer,
+};
+use tokenizers::{Encoding, PostProcessor, Tokenizer, TruncationDirection};
+
+use crate::chunking::Chunker;
 
 pub struct Bekko {
     session: Session,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
+    max_tokens: usize,
     dimensions: usize,
 }
 
@@ -40,12 +51,11 @@ impl Bekko {
             .map_err(|error| anyhow::anyhow!("load tokenizer: {error}"))?;
         tokenizer.with_padding(None);
         tokenizer
-            .with_truncation(Some(TruncationParams {
-                max_length: max_tokens,
-                ..Default::default()
-            }))
-            .map_err(|error| anyhow::anyhow!("configure truncation: {error}"))?;
+            .with_truncation(None)
+            .map_err(|error| anyhow::anyhow!("disable tokenizer truncation: {error}"))?;
+        // Only the default CPU provider is supported for concurrent runs.
         let session = Session::builder()?
+            .with_no_environment_execution_providers()?
             .with_intra_threads(threads)?
             .with_inter_threads(1)?
             .commit_from_file(model)
@@ -60,18 +70,50 @@ impl Bekko {
         );
         Ok(Self {
             session,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
+            max_tokens,
             dimensions,
         })
     }
 
-    pub fn embed(&mut self, text: &str) -> Result<Embedding> {
+    /// Splitting must count every token, even beyond the inference limit.
+    pub fn chunker(&self, max_tokens: usize, overlap: usize) -> Result<Chunker> {
+        Chunker::from_shared(Arc::clone(&self.tokenizer), max_tokens, overlap)
+    }
+
+    // ort 2.0.0-rc.10 requires &mut Session for its high-level API.
+    // Use synchronous OrtApi::Run directly so CPU workers can share one session.
+    // https://onnxruntime.ai/docs/reference/high-level-design.html#key-design-decisions
+    fn run_cpu(&self, ids: &Tensor<i64>, mask: &Tensor<i64>) -> Result<DynValue> {
+        let names = [c"input_ids".as_ptr(), c"attention_mask".as_ptr()];
+        let inputs = [ids.ptr(), mask.ptr()];
+        let outputs = [c"last_hidden_state".as_ptr()];
+        let mut output = ptr::null_mut();
+        // SAFETY: The opaque session and both tensors live through this call.
+        // CPU Run supports concurrent callers. Names, tensors and output slots
+        // are independent per invocation. No mutable Rust session alias is made.
+        unsafe {
+            let status = (ort::api().Run)(
+                self.session.ptr().cast_mut(),
+                ptr::null(),
+                names.as_ptr(),
+                inputs.as_ptr(),
+                inputs.len(),
+                outputs.as_ptr(),
+                outputs.len(),
+                &mut output,
+            );
+            ort::error::status_to_result(status)?;
+            let output = NonNull::new(output).context("missing last_hidden_state")?;
+            // The result owns this OrtValue and retains the originating session.
+            Ok(DynValue::from_ptr(output, Some(self.session.inner())))
+        }
+    }
+
+    pub fn embed(&self, text: &str) -> Result<Embedding> {
         ensure!(!text.trim().is_empty(), "cannot embed empty text");
         // Bekko uses raw text for queries and documents, with no E5-style prefix.
-        let encoding = self
-            .tokenizer
-            .encode(text, true)
-            .map_err(|error| anyhow::anyhow!("tokenize text: {error}"))?;
+        let (encoding, truncated) = encode_input(&self.tokenizer, text, self.max_tokens)?;
         let tokens = encoding.len();
         let ids: Vec<i64> = encoding
             .get_ids()
@@ -83,13 +125,9 @@ impl Bekko {
             .iter()
             .map(|&value| i64::from(value))
             .collect();
-        let outputs = self.session.run(ort::inputs![
-            "input_ids" => Tensor::from_array(([1, tokens], ids))?,
-            "attention_mask" => Tensor::from_array(([1, tokens], mask.clone()))?,
-        ])?;
-        let output = outputs
-            .get("last_hidden_state")
-            .context("expected last_hidden_state output")?;
+        let ids = Tensor::from_array(([1, tokens], ids))?;
+        let attention = Tensor::from_array(([1, tokens], mask.clone()))?;
+        let output = self.run_cpu(&ids, &attention)?;
         let (shape, values) = output.try_extract_tensor::<f32>()?;
         ensure!(
             shape.as_ref() == [1, tokens as i64, 384],
@@ -99,9 +137,33 @@ impl Bekko {
         Ok(Embedding {
             vector,
             tokens,
-            truncated: !encoding.get_overflowing().is_empty(),
+            truncated,
         })
     }
+}
+
+// Keep truncation local to each inference call. The shared tokenizer must
+// remain untruncated for chunk sizing. Reserve the template's special tokens
+// before cutting the input so the final token is preserved.
+fn encode_input(tokenizer: &Tokenizer, text: &str, max_tokens: usize) -> Result<(Encoding, bool)> {
+    let special = tokenizer
+        .get_post_processor()
+        .map_or(0, |p| p.added_tokens(false));
+    let budget = max_tokens
+        .checked_sub(special)
+        .context("token limit below special token count")?;
+    let mut input = tokenizer
+        .encode_fast(text, false)
+        .map_err(|error| anyhow::anyhow!("tokenize text: {error}"))?;
+    let truncated = input.len() > budget;
+    if truncated {
+        input.truncate(budget, 0, TruncationDirection::Right);
+        drop(input.take_overflowing());
+    }
+    let encoding = tokenizer
+        .post_process(input, None, true)
+        .map_err(|error| anyhow::anyhow!("add special tokens: {error}"))?;
+    Ok((encoding, truncated))
 }
 
 fn mean_pool_normalize(
@@ -156,6 +218,49 @@ fn mean_pool_normalize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inference_limits_match_native_truncation_without_changing_chunk_sizing() {
+        use tokenizers::{
+            models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
+            processors::template::TemplateProcessing, TruncationParams,
+        };
+
+        let model = WordLevel::builder()
+            .vocab(
+                [("first".into(), 3), ("last".into(), 4)]
+                    .into_iter()
+                    .collect(),
+            )
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        tokenizer.with_post_processor(Some(
+            TemplateProcessing::builder()
+                .try_single("<bos> $A <eos>")
+                .unwrap()
+                .special_tokens(vec![("<bos>", 2), ("<eos>", 1)])
+                .build()
+                .unwrap(),
+        ));
+        let text = "first first first last";
+        for limit in [2, 3, 5, 6, 7] {
+            let mut native = tokenizer.clone();
+            native
+                .with_truncation(Some(TruncationParams {
+                    max_length: limit,
+                    ..Default::default()
+                }))
+                .unwrap();
+            let expected = native.encode(text, true).unwrap();
+            let (actual, truncated) = encode_input(&tokenizer, text, limit).unwrap();
+            assert_eq!(actual.get_ids(), expected.get_ids());
+            assert_eq!(actual.get_attention_mask(), expected.get_attention_mask());
+            assert_eq!(truncated, limit < 6);
+            assert_eq!(tokenizer.encode(text, false).unwrap().len(), 4);
+        }
+    }
 
     #[test]
     fn padding_is_excluded_and_result_is_unit_length() {

@@ -183,3 +183,21 @@ file hash. Verify chunk hashes and interpret JSON byte offsets in that
 LF representation. Worktree indexing and files marked `-text` require
 byte-for-byte matches. Refresh the conversion rule even when a change
 to Git attributes leaves the file contents and vectors unchanged.
+
+## D-018: On-demand indexing and embedding reuse
+
+**Accepted for 0.3.0.** Each Git worktree has its own worker and one
+active index. Search refreshes this index from saved files before retrieval.
+There is no file watcher, background scan or separate embedding cache.
+Reuse compatible vectors from the current index during incremental updates.
+
+This extends D-001 and D-002. Apply `den-knowledge` to tracked paths and
+to untracked paths that pass Git's standard ignore rules. Never stage a
+draft. An edit to an already staged file is searchable immediately. The
+worktree bytes, including CRLF, determine hashes and positions.
+
+This replaces the staged indexing and hook requirements in D-003, D-006,
+D-010 and D-017. Retain atomic publication and verify that search leaves
+staged blobs untouched. Version 0.3.0 removes `den index` and
+`den install-hook`. See the [upgrade instructions](../README.md#upgrading-to-030)
+and [maintenance roadmap](DOCUMENT_MAINTENANCE.md#on-demand-indexing).

@@ -77,8 +77,6 @@ pub fn vector_blob(vector: &[f32]) -> Result<Vec<u8>> {
 pub struct Candidate {
     pub path: String,
     pub file_hash: String,
-    #[serde(skip)]
-    pub allow_crlf: bool,
     pub chunk_hash: String,
     pub start_byte: usize,
     pub end_byte: usize,
@@ -96,7 +94,7 @@ pub async fn nearest(pool: &SqlitePool, vector: &[f32], limit: usize) -> Result<
         "candidate limit must be 1..4096"
     );
     let rows = sqlx::query(
-        "SELECT f.path, f.source_hash AS file_hash, f.allow_crlf, c.source_hash AS chunk_hash,
+        "SELECT f.path, f.source_hash AS file_hash, c.source_hash AS chunk_hash,
         c.start_byte, c.end_byte, c.start_line, c.start_column, c.end_line, c.end_column, v.distance
         FROM chunk_vectors v JOIN chunks c ON c.id = v.chunk_id JOIN files f ON f.id = c.file_id
         WHERE v.embedding MATCH ? AND v.k = ? ORDER BY v.distance",
@@ -110,7 +108,6 @@ pub async fn nearest(pool: &SqlitePool, vector: &[f32], limit: usize) -> Result<
             Ok(Candidate {
                 path: row.try_get("path")?,
                 file_hash: row.try_get("file_hash")?,
-                allow_crlf: row.try_get("allow_crlf")?,
                 chunk_hash: row.try_get("chunk_hash")?,
                 start_byte: usize::try_from(row.try_get::<i64, _>("start_byte")?)?,
                 end_byte: usize::try_from(row.try_get::<i64, _>("end_byte")?)?,
@@ -133,31 +130,19 @@ pub fn read_candidate(root: &Path, candidate: &Candidate) -> Result<String> {
 
 pub fn read_source(root: &Path, candidate: &Candidate) -> Result<String> {
     use crate::source::hash;
-    let bytes = crate::source::read_worktree(root, &candidate.path)?
-        .context("source missing; rerun den index")?;
-    let source = String::from_utf8(bytes)?;
-    if hash(source.as_bytes()) == candidate.file_hash {
-        return Ok(source);
-    }
-    // Keep offsets, excerpts and hashes in the indexed Git blob's coordinate
-    // system. Only an exact match of the entire reconstructed blob is valid.
-    if candidate.allow_crlf && source.contains("\r\n") {
-        let lf = source.replace("\r\n", "\n");
-        if hash(lf.as_bytes()) == candidate.file_hash {
-            return Ok(lf);
-        }
-    }
-    anyhow::bail!("source changed; rerun den index")
+    let bytes = crate::source::read_worktree(root, &candidate.path)?.context("source missing")?;
+    ensure!(hash(&bytes) == candidate.file_hash, "source changed");
+    Ok(String::from_utf8(bytes)?)
 }
 
 pub fn extract_candidate<'a>(text: &'a str, candidate: &Candidate) -> Result<&'a str> {
     use crate::source::hash;
     let part = text
         .get(candidate.start_byte..candidate.end_byte)
-        .context("invalid source offsets; rerun den index")?;
+        .context("invalid source offsets")?;
     ensure!(
         hash(part.as_bytes()) == candidate.chunk_hash,
-        "chunk hash mismatch; rerun den index"
+        "chunk hash mismatch"
     );
     Ok(part)
 }

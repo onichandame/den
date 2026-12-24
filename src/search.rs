@@ -1,8 +1,11 @@
-use crate::database::{self, Candidate};
+use crate::{
+    database::{self, Candidate},
+    source::Snapshot,
+};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Passage {
@@ -36,7 +39,7 @@ pub struct Response {
 
 pub async fn search(
     pool: &SqlitePool,
-    root: &Path,
+    snapshot: &Snapshot,
     query: String,
     vector: &[f32],
     limit: usize,
@@ -45,7 +48,7 @@ pub async fn search(
 ) -> Result<Response> {
     search_with_options(
         pool,
-        root,
+        snapshot,
         query,
         vector,
         SearchOptions {
@@ -68,7 +71,7 @@ pub struct SearchOptions<'a> {
 
 pub async fn search_with_options(
     pool: &SqlitePool,
-    root: &Path,
+    snapshot: &Snapshot,
     query: String,
     vector: &[f32],
     options: SearchOptions<'_>,
@@ -86,7 +89,7 @@ pub async fn search_with_options(
         let candidates = database::nearest(pool, vector, count).await?;
         let exhausted = candidates.len() < count;
         let mut response = aggregate(
-            root,
+            snapshot,
             candidates,
             limit,
             max_passages,
@@ -150,7 +153,7 @@ impl Span<'_> {
 }
 
 fn aggregate(
-    root: &Path,
+    snapshot: &Snapshot,
     candidates: Vec<Candidate>,
     limit: usize,
     max_passages: usize,
@@ -170,25 +173,22 @@ fn aggregate(
     let mut stale_paths = Vec::new();
     for (path, mut hits) in groups {
         hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        // Validate the file once, then validate every hit against the same buffer.
-        let source = match database::read_source(root, &hits[0]) {
-            Ok(source) => source,
-            Err(_) => {
-                stale_paths.push(path);
-                continue;
-            }
+        // Offsets and hashes refer to the bytes captured for this request.
+        let Some(file) = snapshot.files.get(&path) else {
+            stale_paths.push(path);
+            continue;
         };
-        let file_hash = hits[0].file_hash.clone();
+        let source = &file.text;
         let outline = if crate::chunking::route(&path) != "markdown" {
             crate::markdown::Outline::default()
         } else if preview_query.is_some() {
-            crate::markdown::Outline::for_preview(&source)
+            crate::markdown::Outline::for_preview(source)
         } else {
-            crate::markdown::Outline::parse(&source)
+            crate::markdown::Outline::parse(source)
         };
         let mut selected: Vec<Span> = Vec::new();
         for hit in &hits {
-            if hit.file_hash != file_hash || database::extract_candidate(&source, hit).is_err() {
+            if hit.file_hash != file.hash || database::extract_candidate(source, hit).is_err() {
                 if !stale_paths.contains(&path) {
                     stale_paths.push(path.clone());
                 }
@@ -234,14 +234,14 @@ fn aggregate(
         let passages = selected
             .into_iter()
             .map(|span| {
-                let mut candidate = span.candidate(&source, &outline, preview_query);
+                let mut candidate = span.candidate(source, &outline, preview_query);
                 let text = source[candidate.start_byte..candidate.end_byte].to_owned();
                 candidate.chunk_hash = crate::source::hash(text.as_bytes());
                 Passage {
                     document_title: outline.title.clone(),
                     section_paths: outline.paths(candidate.start_byte, candidate.end_byte),
                     table_prefix: preview_query
-                        .and_then(|_| outline.table_prefix(&source, candidate.start_byte)),
+                        .and_then(|_| outline.table_prefix(source, candidate.start_byte)),
                     candidate,
                     text,
                 }
@@ -272,17 +272,34 @@ fn aggregate(
 mod tests {
     use super::*;
 
+    fn sources(files: &[(&str, &str)]) -> Snapshot {
+        Snapshot {
+            files: files
+                .iter()
+                .map(|&(path, text)| {
+                    (
+                        path.to_owned(),
+                        crate::source::SourceFile {
+                            text: text.to_owned(),
+                            hash: crate::source::hash(text.as_bytes()),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn repository_decision_excerpt_has_title_and_heading_context() {
         let source = include_str!("../docs/decisions.md");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let snapshot = sources(&[("docs/decisions.md", source)]);
         let start = source.find("Den may return search results").unwrap();
         let end = source.find("## D-006").unwrap();
         let mut candidate = hit("docs/decisions.md", source, start, end, 0.1);
         candidate.start_line = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
         candidate.end_line =
             candidate.start_line + source[start..end].bytes().filter(|b| *b == b'\n').count();
-        let response = aggregate(root, vec![candidate], 1, 3, None, None);
+        let response = aggregate(&snapshot, vec![candidate], 1, 3, None, None);
         let passage = &response.results[0].passages[0];
         assert_eq!(passage.document_title.as_deref(), Some("den Decisions"));
         assert_eq!(
@@ -309,7 +326,6 @@ mod tests {
         let mut query = vec![0.0; 384];
         query[0] = 1.0;
         for (id, path, content) in [(1, "large.md", "a".repeat(40)), (2, "other.md", "b".into())] {
-            std::fs::write(dir.path().join(path), &content).unwrap();
             sqlx::query(
                 "INSERT INTO files (id, path, source_hash, splitter) VALUES (?, ?, ?, 'text')",
             )
@@ -338,26 +354,19 @@ mod tests {
                     .unwrap();
             }
         }
-        let response = search(&pool, dir.path(), "test".into(), &query, 2, 3, None)
+        let snapshot = sources(&[("large.md", &"a".repeat(40)), ("other.md", "b")]);
+        let response = search(&pool, &snapshot, "test".into(), &query, 2, 3, None)
             .await
             .unwrap();
         assert_eq!(response.results.len(), 2);
         assert_eq!(response.results[1].path, "other.md");
         assert!(!response.candidate_limit_reached);
-        let response = search(
-            &pool,
-            dir.path(),
-            "test".into(),
-            &query,
-            1,
-            3,
-            Some("other"),
-        )
-        .await
-        .unwrap();
+        let response = search(&pool, &snapshot, "test".into(), &query, 1, 3, Some("other"))
+            .await
+            .unwrap();
         assert_eq!(response.results[0].path, "other.md");
-        std::fs::write(dir.path().join("large.md"), "changed").unwrap();
-        let response = search(&pool, dir.path(), "test".into(), &query, 1, 3, None)
+        let snapshot = sources(&[("large.md", "changed"), ("other.md", "b")]);
+        let response = search(&pool, &snapshot, "test".into(), &query, 1, 3, None)
             .await
             .unwrap();
         assert_eq!(response.results[0].path, "other.md");
@@ -367,7 +376,6 @@ mod tests {
 
     fn hit(path: &str, source: &str, start: usize, end: usize, distance: f64) -> Candidate {
         Candidate {
-            allow_crlf: false,
             path: path.into(),
             file_hash: crate::source::hash(source.as_bytes()),
             chunk_hash: crate::source::hash(&source.as_bytes()[start..end]),
@@ -383,12 +391,10 @@ mod tests {
 
     #[test]
     fn files_rank_by_best_hit_and_overlapping_passages_merge() {
-        let dir = tempfile::tempdir().unwrap();
         let text = "abcdefghijklmnopqrst";
-        std::fs::write(dir.path().join("a.md"), text).unwrap();
-        std::fs::write(dir.path().join("b.md"), text).unwrap();
+        let snapshot = sources(&[("a.md", text), ("b.md", text)]);
         let response = aggregate(
-            dir.path(),
+            &snapshot,
             vec![
                 hit("a.md", text, 10, 15, 0.1),
                 hit("a.md", text, 0, 5, 0.2),
@@ -417,10 +423,10 @@ mod tests {
     #[test]
     fn preview_locates_matching_section_in_a_multi_section_chunk() {
         let source = include_str!("../docs/decisions.md");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let snapshot = sources(&[("docs/decisions.md", source)]);
         let end = source.find("## D-004").unwrap();
         let candidate = hit("docs/decisions.md", source, 0, end, 0.1);
-        let response = aggregate(root, vec![candidate], 1, 1, None, Some("staged blob"));
+        let response = aggregate(&snapshot, vec![candidate], 1, 1, None, Some("staged blob"));
         let passage = &response.results[0].passages[0];
         assert!(passage.text.starts_with("The pre-commit integration"));
         assert_eq!(
@@ -432,7 +438,6 @@ mod tests {
 
     #[test]
     fn heading_and_table_previews_preserve_evidence_and_source_coordinates() {
-        let dir = tempfile::tempdir().unwrap();
         let path = "index.md";
         let heading = "## NDQ 与 BTC 组合研究";
         let header = "| 类型 | 记录 |\r\n| --- | --- |\r\n";
@@ -440,7 +445,7 @@ mod tests {
         let source = format!(
             "{heading}\r\n\r\n{header}| 旧条目 | ADR-187 |\r\n{row}\r\n\r\n## Other\r\n不要显示"
         );
-        std::fs::write(dir.path().join(path), &source).unwrap();
+        let snapshot = sources(&[(path, &source)]);
         let run = |end, query| {
             let start = if end == heading.len() {
                 0
@@ -450,7 +455,7 @@ mod tests {
             let mut candidate = hit(path, &source, start, end, 0.1);
             candidate.start_line = if start == 0 { 1 } else { 6 };
             candidate.start_column = 1;
-            aggregate(dir.path(), vec![candidate], 1, 1, None, query)
+            aggregate(&snapshot, vec![candidate], 1, 1, None, query)
         };
         let query = Some("BTC_ENABLED NDQ_ENABLED");
         let preview = run(heading.len(), query);
@@ -487,15 +492,14 @@ mod tests {
 
     #[test]
     fn merged_preview_starts_at_best_chunk_and_json_keeps_full_span() {
-        let dir = tempfile::tempdir().unwrap();
         let text = "# Manual\n## Intro\nOld context.\n## Reading\nBest answer.";
-        std::fs::write(dir.path().join("manual.md"), text).unwrap();
+        let snapshot = sources(&[("manual.md", text)]);
         let start = text.find("Best answer").unwrap();
         let run = |preview| {
             let mut best = hit("manual.md", text, start, text.len(), 0.1);
             best.start_line = 5;
             let earlier = hit("manual.md", text, 0, start + 4, 0.4);
-            aggregate(dir.path(), vec![earlier, best], 1, 1, None, preview)
+            aggregate(&snapshot, vec![earlier, best], 1, 1, None, preview)
         };
         let response = run(Some("best"));
         let preview = &response.results[0].passages[0];
@@ -511,11 +515,9 @@ mod tests {
 
     #[test]
     fn stale_files_do_not_consume_file_slots_and_prefix_filters() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.md"), "changed").unwrap();
-        std::fs::write(dir.path().join("b.md"), "valid").unwrap();
+        let snapshot = sources(&[("a.md", "changed"), ("b.md", "valid")]);
         let response = aggregate(
-            dir.path(),
+            &snapshot,
             vec![
                 hit("a.md", "old", 0, 3, 0.1),
                 hit("b.md", "valid", 0, 5, 0.2),
@@ -528,7 +530,7 @@ mod tests {
         assert_eq!(response.results[0].path, "b.md");
         assert_eq!(response.stale_paths, ["a.md"]);
         let response = aggregate(
-            dir.path(),
+            &snapshot,
             vec![hit("b.md", "valid", 0, 5, 0.2)],
             1,
             3,

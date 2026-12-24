@@ -1,51 +1,43 @@
-//! Incremental indexing: frozen sources -> chunks -> vectors -> transaction.
-
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
-
-use anyhow::{ensure, Context, Result};
-use indicatif::{ProgressBar, ProgressStyle};
-use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
-
+//! Refresh the active worktree index before search.
 use crate::{
     chunking::{route, Chunk, Chunker},
     database,
-    models::{select_reference, ModelRef, ModelStore},
-    source::{hash, repository, Snapshot},
+    models::ModelRef,
+    source::{hash, Snapshot, SourceFile},
+};
+use anyhow::{ensure, Context, Result};
+use rayon::{prelude::*, ThreadPool};
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    path::Path,
 };
 
-#[derive(Debug)]
-pub struct Options {
-    pub repo: Option<PathBuf>,
-    pub staged: bool,
-    pub index_file: Option<PathBuf>,
-    pub all: bool,
-    pub json: bool,
-    pub data_dir: Option<PathBuf>,
-    pub runtime: Option<PathBuf>,
-    pub threads: usize,
-    pub chunk_tokens: usize,
-    pub overlap: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pipeline {
-    pub model: ModelRef,
-    pub dimensions: usize,
-    pub chunk_tokens: usize,
-    pub overlap: usize,
-    pub contract: String,
+#[derive(Serialize, Deserialize)]
+struct Pipeline {
+    model: ModelRef,
+    dimensions: usize,
+    chunk_tokens: usize,
+    overlap: usize,
+    contract: String,
 }
 
 impl Pipeline {
     fn new(model: ModelRef, tokens: usize, overlap: usize) -> Self {
-        Self { model, dimensions: 384, chunk_tokens: tokens, overlap,
-            contract: "raw-v1;mean-mask-l2;text-splitter-0.33.0;tokenizers-0.23.2;routes-v1-ignore-0.4.33;tree-sitter-0.27.1;grammars-rust-0.24.2-python-0.25.0-js-0.25.0-ts-0.23.2-go-0.25.0-bash-0.25.1".to_owned() }
+        Self {
+            model,
+            dimensions: 384,
+            chunk_tokens: tokens,
+            overlap,
+            contract: concat!(
+                "raw-v1;mean-mask-l2;text-splitter-0.33.0;tokenizers-0.23.2;",
+                "routes-v1-ignore-0.4.33;tree-sitter-0.27.1;",
+                "grammars-rust-0.24.2-python-0.25.0-js-0.25.0-ts-0.23.2-go-0.25.0-bash-0.25.1"
+            )
+            .to_owned(),
+        }
     }
 
     fn fingerprint(&self) -> Result<String> {
@@ -53,390 +45,250 @@ impl Pipeline {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct Summary {
-    pub files: usize,
-    pub added: usize,
-    pub updated: usize,
-    pub deleted: usize,
-    pub unchanged: usize,
-    pub chunks: usize,
-    pub embedded: usize,
-    pub reused: usize,
-    pub text_files: usize,
-    pub source: String,
-    pub elapsed_ms: u128,
+/// Limit parallel work per indexing request, including concurrent CPU inference.
+pub const MAX_THREADS: usize = 8;
+
+#[derive(Clone, Copy, Default)]
+pub struct RefreshOptions<'a> {
+    pub chunk_tokens: Option<u16>,
+    pub overlap: Option<u16>,
+    pub workers: Option<&'a ThreadPool>,
 }
 
-struct Progress(ProgressBar);
-impl Progress {
-    fn new(quiet: bool) -> Self {
-        let bar = if quiet {
-            ProgressBar::hidden()
-        } else {
-            ProgressBar::new_spinner()
-        };
-        bar.set_style(
-            ProgressStyle::with_template("{spinner:.cyan} {elapsed_precise} {msg}").unwrap(),
-        );
-        bar.enable_steady_tick(Duration::from_millis(90));
-        Self(bar)
-    }
-    fn stage(&self, message: impl Into<String>) {
-        self.0.set_message(message.into());
-        self.0.tick();
-    }
-    fn count(&self, prefix: &str, length: usize) {
-        self.0.set_style(
-            ProgressStyle::with_template(
-                "{spinner:.cyan} {prefix:>8} [{bar:28.cyan/blue}] {pos}/{len} {msg}",
-            )
-            .unwrap()
-            .progress_chars("=>-"),
-        );
-        self.0.set_prefix(prefix.to_owned());
-        self.0.set_length(length as u64);
-        self.0.set_position(0);
-    }
-}
-impl Drop for Progress {
+// A concurrent Git child on Unix may briefly inherit the locked file
+// description between fork and exec. Explicit unlock releases it immediately
+// on every exit path, including failed refreshes.
+struct RefreshLock(File);
+
+impl Drop for RefreshLock {
     fn drop(&mut self) {
-        self.0.finish_and_clear();
+        let _ = self.0.unlock();
     }
 }
 
-/// Tests supply a deterministic backend; production constructs ONNX lazily.
-pub trait Encoder {
-    fn encode(&mut self, text: &str) -> Result<Vec<f32>>;
-}
-
-#[cfg(feature = "bekko")]
-impl Encoder for crate::embedding::Bekko {
-    fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
-        let result = self.embed(text)?;
-        ensure!(
-            !result.truncated,
-            "embedding input was truncated; index not published"
-        );
-        Ok(result.vector)
-    }
-}
-
-pub async fn run(options: Options) -> Result<Summary> {
-    let started = Instant::now();
-    ensure!(
-        (8..=510).contains(&options.chunk_tokens),
-        "chunk-tokens must be between 8 and 510"
-    );
-    ensure!(
-        options.overlap < options.chunk_tokens.min(256),
-        "overlap must be smaller than min(256, chunk-tokens)"
-    );
-    let root = repository(options.repo.as_deref())?;
-    let state = root.join(".den");
-    fs::create_dir_all(&state)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state.join("index.lock"))?;
-    lock.try_lock()
-        .context("another den index process is running")?;
-    let progress = Progress::new(options.json);
-    progress.stage("Preparing SQLite and applying migrations");
-    let pool = database::open(&state.join("index.sqlite")).await?;
-    let result = async {
-        progress.stage("Freezing selected Git sources");
-        let snapshot = Snapshot::capture_with_index(&root, options.staged, options.index_file)?;
-        let store = ModelStore::new(options.data_dir.as_deref())?;
-        let reference = select_reference(&store, Some(&root), None)?;
-        let pipeline = Pipeline::new(reference.clone(), options.chunk_tokens, options.overlap);
-        // Reuse unchanged files without downloading, loading or tokenizing a model.
-        let needs_chunking = needs_chunker(&pool, &snapshot, &pipeline, options.all).await?;
-        let chunker = if needs_chunking {
-            progress.stage("Verifying model and tokenizer artifacts");
-            let files = store.ensure(&reference)?;
-            Some(Chunker::from_file(
-                &files.tokenizer,
-                options.chunk_tokens,
-                options.overlap,
-            )?)
-        } else {
-            None
-        };
-        let mut factory = || -> Result<Box<dyn Encoder>> {
-            #[cfg(feature = "bekko")]
-            {
-                let runtime = options
-                    .runtime
-                    .clone()
-                    .map(Ok)
-                    .unwrap_or_else(|| store.ensure_runtime())?;
-                let runtime = runtime.canonicalize().context("locate ONNX Runtime")?;
-                ort::init_from(runtime.to_str().context("runtime path must be UTF-8")?)
-                    .with_name("den-index")
-                    .commit()?;
-                let files = store.ensure(&reference)?;
-                Ok(Box::new(crate::embedding::Bekko::load(
-                    &files.model,
-                    &files.tokenizer,
-                    options.threads,
-                    512,
-                    384,
-                )?))
-            }
-            #[cfg(not(feature = "bekko"))]
-            {
-                anyhow::bail!("index encoding requires building den with the bekko feature");
-            }
-        };
-        let mut summary = build(
-            &pool,
-            &root,
-            &snapshot,
-            BuildConfig {
-                pipeline: &pipeline,
-                chunker: chunker.as_ref(),
-                force: options.all,
-            },
-            &progress,
-            &mut factory,
-        )
-        .await?;
-        // The pipeline identity is also in SQLite, so a failed JSON write cannot
-        // silently mix vector spaces on the next run.
-        reference.write(&root)?;
-        summary.elapsed_ms = started.elapsed().as_millis();
-        Ok(summary)
-    }
-    .await;
-    pool.close().await;
-    result
-}
-
-/// Run indexing with an already loaded encoder and database. Used by the
-/// search daemon so repeated index commands do not reload ONNX Runtime.
-pub async fn run_with_encoder(
-    options: Options,
-    root: PathBuf,
-    pool: SqlitePool,
-    reference: ModelRef,
-    tokenizer: PathBuf,
-    encoder: Box<dyn Encoder>,
-) -> Result<Summary> {
-    let started = Instant::now();
-    ensure!(
-        (8..=510).contains(&options.chunk_tokens),
-        "chunk-tokens must be between 8 and 510"
-    );
-    ensure!(
-        options.overlap < options.chunk_tokens.min(256),
-        "overlap must be smaller than min(256, chunk-tokens)"
-    );
-    let state = root.join(".den");
-    fs::create_dir_all(&state)?;
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(state.join("index.lock"))?;
-    lock.try_lock()
-        .context("another den index process is running")?;
-    let progress = Progress::new(options.json);
-    progress.stage("Freezing selected Git sources");
-    let snapshot = Snapshot::capture_with_index(&root, options.staged, options.index_file)?;
-    let pipeline = Pipeline::new(reference.clone(), options.chunk_tokens, options.overlap);
-    let needs_chunking = needs_chunker(&pool, &snapshot, &pipeline, options.all).await?;
-    let chunker = if needs_chunking {
-        Some(Chunker::from_file(
-            &tokenizer,
-            options.chunk_tokens,
-            options.overlap,
-        )?)
-    } else {
-        None
-    };
-    let mut encoder = Some(encoder);
-    let mut factory = || encoder.take().context("index encoder already consumed");
-    let mut summary = build(
-        &pool,
-        &root,
-        &snapshot,
-        BuildConfig {
-            pipeline: &pipeline,
-            chunker: chunker.as_ref(),
-            force: options.all,
-        },
-        &progress,
-        &mut factory,
-    )
-    .await?;
-    reference.write(&root)?;
-    summary.elapsed_ms = started.elapsed().as_millis();
-    Ok(summary)
-}
-
-async fn needs_chunker(
+/// Capture exactly the worktree used for the upcoming search. Only files
+/// with new content need chunking. No cache survives removal from this index.
+pub async fn refresh(
     pool: &SqlitePool,
-    snapshot: &Snapshot,
-    pipeline: &Pipeline,
-    force: bool,
-) -> Result<bool> {
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT fingerprint FROM index_config WHERE id=1")
+    root: &Path,
+    reference: &ModelRef,
+    options: RefreshOptions<'_>,
+    make_chunker: impl FnOnce(usize, usize) -> Result<Chunker>,
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<Snapshot> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join(".den/index.lock"))?;
+    lock.try_lock()
+        .context("another index refresh is running")?;
+    let _guard = RefreshLock(lock);
+
+    let check_pin = || -> Result<bool> {
+        let pin = ModelRef::read(root)?;
+        ensure!(
+            pin.as_ref().is_none_or(|pin| pin == reference),
+            "model reference changed; run `den daemon stop` and search again"
+        );
+        Ok(pin.is_some())
+    };
+    let pinned = check_pin()?;
+    let pin_if_missing = || -> Result<()> {
+        if !pinned && !check_pin()? {
+            reference.write(root)?;
+        }
+        Ok(())
+    };
+    let previous: Option<(String, String, String)> =
+        sqlx::query_as("SELECT fingerprint,config_json,source_kind FROM index_config WHERE id=1")
             .fetch_optional(pool)
             .await?;
-    if let Some(stored) = stored {
-        ensure!(
-            stored == pipeline.fingerprint()? || force,
-            "model or chunking configuration changed; run den index --all to rebuild"
-        );
-    }
-    if force {
-        return Ok(!snapshot.files.is_empty());
-    }
-    let rows = sqlx::query("SELECT path, source_hash FROM files")
-        .fetch_all(pool)
+    let prior = previous
+        .as_ref()
+        .map(|(_, json, _)| serde_json::from_str::<Pipeline>(json))
+        .transpose()?;
+    let tokens = options
+        .chunk_tokens
+        .map(usize::from)
+        .unwrap_or_else(|| prior.as_ref().map_or(240, |p| p.chunk_tokens));
+    let overlap = options
+        .overlap
+        .map(usize::from)
+        .unwrap_or_else(|| prior.as_ref().map_or(32, |p| p.overlap));
+    ensure!(
+        (8..=510).contains(&tokens),
+        "chunk-tokens must be between 8 and 510"
+    );
+    ensure!(
+        overlap < tokens.min(256),
+        "overlap must be smaller than min(256, chunk-tokens)"
+    );
+
+    let pipeline = Pipeline::new(reference.clone(), tokens, overlap);
+    let fingerprint = pipeline.fingerprint()?;
+    let force =
+        previous.is_none_or(|(stored, _, kind)| stored != fingerprint || kind != "worktree");
+    let mut make_chunker = Some(make_chunker);
+    let mut chunker = None;
+    let mut retry_vectors = None;
+    loop {
+        let snapshot = Snapshot::capture_with_pool(root, options.workers)?;
+        let mut old: HashMap<String, String> =
+            sqlx::query_as::<_, (String, String)>("SELECT path, source_hash FROM files")
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .collect();
+        let mut changed = Vec::new();
+        for (path, file) in &snapshot.files {
+            let prior = old.remove(path);
+            if force || prior.as_ref() != Some(&file.hash) {
+                changed.push((path.as_str(), file));
+            }
+        }
+        // Paths left in the previous index are deletions (including newly ignored drafts).
+        if !force && changed.is_empty() && old.is_empty() {
+            pin_if_missing()?;
+            return Ok(snapshot);
+        }
+        let prepared = if changed.is_empty() {
+            Vec::new()
+        } else {
+            if let Some(make) = make_chunker.take() {
+                chunker = Some(make(tokens, overlap)?);
+            }
+            split_files(changed, chunker.as_ref().unwrap(), options.workers)?
+        };
+        let retrying = retry_vectors.is_some();
+        let vectors = prepare_vectors(
+            pool,
+            &prepared,
+            force,
+            options.workers,
+            retry_vectors.take().unwrap_or_default(),
+            &encode,
+        )
         .await?;
-    let old: HashMap<String, String> = rows
-        .into_iter()
-        .map(|r| (r.get("path"), r.get("source_hash")))
-        .collect();
-    Ok(snapshot
-        .files
-        .iter()
-        .any(|f| old.get(&f.path) != Some(&f.hash)))
+        if !snapshot.is_current(root, options.workers)? {
+            ensure!(
+                !retrying,
+                "source changed during both indexing attempts; previous index retained, retry the search"
+            );
+            // Retry only a verified change, before any write. The pipeline
+            // stays fixed, so exact chunk matches can keep their embeddings.
+            retry_vectors = Some(vectors);
+            continue;
+        }
+        // A failed first pin must never leave a newly committed index behind.
+        pin_if_missing()?;
+        publish(pool, &pipeline, &old, prepared, &vectors).await?;
+        return Ok(snapshot);
+    }
 }
 
-struct Prepared {
-    path: String,
-    hash: String,
-    allow_crlf: bool,
-    kind: &'static str,
+struct Prepared<'a> {
+    path: &'a str,
+    source: &'a SourceFile,
     chunks: Vec<Chunk>,
 }
 
-#[derive(Clone, Copy)]
-struct BuildConfig<'a> {
-    pipeline: &'a Pipeline,
-    chunker: Option<&'a Chunker>,
-    force: bool,
+// Split in parallel, but preserve path order for stable SQLite row IDs and
+// tie-breaking, regardless of which worker finishes first.
+fn split_files<'a>(
+    changed: Vec<(&'a str, &'a SourceFile)>,
+    chunker: &Chunker,
+    workers: Option<&ThreadPool>,
+) -> Result<Vec<Prepared<'a>>> {
+    let split = |(path, file): (&'a str, &'a SourceFile)| {
+        Ok(Prepared {
+            path,
+            source: file,
+            chunks: chunker.split(path, &file.text)?,
+        })
+    };
+    match workers {
+        Some(pool) if changed.len() > 1 => {
+            pool.install(|| changed.into_par_iter().map(split).collect())
+        }
+        _ => changed.into_iter().map(split).collect(),
+    }
 }
 
-async fn build(
-    pool: &SqlitePool,
-    root: &Path,
-    snapshot: &Snapshot,
-    settings: BuildConfig<'_>,
-    progress: &Progress,
-    factory: &mut dyn FnMut() -> Result<Box<dyn Encoder>>,
-) -> Result<Summary> {
-    let BuildConfig {
-        pipeline,
-        chunker,
-        force,
-    } = settings;
-    let mut summary = Summary {
-        files: snapshot.files.len(),
-        source: if snapshot.tree.is_some() {
-            "staged"
-        } else {
-            "worktree"
-        }
-        .to_owned(),
-        ..Summary::default()
+fn encode_pending(
+    pending: BTreeMap<String, &str>,
+    workers: Option<&ThreadPool>,
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<HashMap<String, Vec<u8>>> {
+    let run = |(digest, text): (String, &str)| {
+        let vector = encode(text)
+            .and_then(|vector| database::vector_blob(&vector))
+            .context("encode chunk; previous index retained")?;
+        Ok((digest, vector))
     };
-    let rows = sqlx::query("SELECT path, source_hash, allow_crlf FROM files")
-        .fetch_all(pool)
-        .await?;
-    let old: HashMap<String, (String, bool)> = rows
-        .into_iter()
-        .map(|r| (r.get("path"), (r.get("source_hash"), r.get("allow_crlf"))))
-        .collect();
-    let paths: HashSet<_> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
-    let deleted: Vec<_> = old
-        .keys()
-        .filter(|path| !paths.contains(path.as_str()))
-        .cloned()
-        .collect();
-    summary.deleted = deleted.len();
-    let mut prepared = Vec::new();
-    let mut policy_updates = Vec::new();
+    match workers {
+        Some(pool) if pending.len() > 1 => {
+            pool.install(|| pending.into_par_iter().map(run).collect())
+        }
+        _ => pending.into_iter().map(run).collect(),
+    }
+}
+
+async fn prepare_vectors(
+    pool: &SqlitePool,
+    prepared: &[Prepared<'_>],
+    force: bool,
+    workers: Option<&ThreadPool>,
+    mut reuse: HashMap<String, Vec<u8>>,
+    encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
+) -> Result<HashMap<String, Vec<u8>>> {
     let mut pending = BTreeMap::new();
     let mut vectors: HashMap<String, Vec<u8>> = HashMap::new();
-    progress.count("Split", snapshot.files.len());
-    for file in &snapshot.files {
-        progress.stage(file.path.clone());
-        let kind = route(&file.path);
-        summary.text_files += usize::from(kind == "text");
-        if let Some((_, previous)) = old
-            .get(&file.path)
-            .filter(|(hash, _)| !force && hash == &file.hash)
-        {
-            if *previous != file.allow_crlf {
-                policy_updates.push(file);
-            }
-            summary.unchanged += 1;
-            progress.0.inc(1);
-            continue;
-        }
-        if old.contains_key(&file.path) {
-            summary.updated += 1;
-        } else {
-            summary.added += 1;
-        }
-        let chunks = chunker
-            .context("chunker required for changed files")?
-            .split(&file.path, &file.text)?;
-        for chunk in &chunks {
+    for file in prepared {
+        let source = &file.source.text;
+        for chunk in &file.chunks {
             if vectors.contains_key(&chunk.hash) || pending.contains_key(&chunk.hash) {
-                summary.reused += 1;
                 continue;
             }
-            let exists = if force {
+            let existing = if let Some(vector) = reuse.remove(&chunk.hash) {
+                Some(vector)
+            } else if force {
                 None
             } else {
                 sqlx::query_scalar::<_, Vec<u8>>("SELECT v.embedding FROM chunks c JOIN chunk_vectors v ON v.chunk_id=c.id WHERE c.source_hash=? LIMIT 1")
-                    .bind(&chunk.hash).fetch_optional(pool).await?
+                        .bind(&chunk.hash).fetch_optional(pool).await?
             };
-            if let Some(vector) = exists {
+            if let Some(vector) = existing {
                 vectors.insert(chunk.hash.clone(), vector);
-                summary.reused += 1;
             } else {
-                pending
-                    .entry(chunk.hash.clone())
-                    .or_insert_with(|| file.text[chunk.start_byte..chunk.end_byte].to_owned());
+                pending.insert(
+                    chunk.hash.clone(),
+                    &source[chunk.start_byte..chunk.end_byte],
+                );
             }
         }
-        prepared.push(Prepared {
-            path: file.path.clone(),
-            hash: file.hash.clone(),
-            allow_crlf: file.allow_crlf,
-            kind,
-            chunks,
-        });
-        progress.0.inc(1);
     }
-    if !pending.is_empty() {
-        progress.count("Encode", pending.len());
-        progress.stage("Loading ONNX Runtime and fixed model");
-        let mut encoder = factory()?;
-        for (digest, text) in pending {
-            progress.stage(format!("{} tokens max", pipeline.chunk_tokens));
-            let vector = encoder
-                .encode(&text)
-                .context("encode chunk; previous index retained")?;
-            vectors.insert(digest, database::vector_blob(&vector)?);
-            summary.embedded += 1;
-            progress.0.inc(1);
-        }
-    }
-    progress.stage("Checking source snapshot and publishing transaction");
-    snapshot.validate(root, snapshot.tree.is_some())?;
+    // Release obsolete chunks from the first attempt before inference.
+    drop(reuse);
+    vectors.extend(encode_pending(pending, workers, encode)?);
+    Ok(vectors)
+}
+
+// Keep all Git and CPU work outside the single SQLite write transaction.
+async fn publish(
+    pool: &SqlitePool,
+    pipeline: &Pipeline,
+    old: &HashMap<String, String>,
+    prepared: Vec<Prepared<'_>>,
+    vectors: &HashMap<String, Vec<u8>>,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
-    for path in deleted.iter().chain(prepared.iter().map(|file| &file.path)) {
+    for path in old
+        .keys()
+        .map(String::as_str)
+        .chain(prepared.iter().map(|f| f.path))
+    {
         sqlx::query("DELETE FROM chunk_vectors WHERE chunk_id IN (SELECT c.id FROM chunks c JOIN files f ON f.id=c.file_id WHERE f.path=?)")
             .bind(path).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM files WHERE path=?")
@@ -444,23 +296,14 @@ async fn build(
             .execute(&mut *tx)
             .await?;
     }
-    for file in policy_updates {
-        sqlx::query("UPDATE files SET allow_crlf=? WHERE path=?")
-            .bind(file.allow_crlf)
-            .bind(&file.path)
-            .execute(&mut *tx)
-            .await?;
-    }
     for file in prepared {
-        let id =
-            sqlx::query("INSERT INTO files(path,source_hash,splitter,allow_crlf) VALUES (?,?,?,?)")
-                .bind(file.path)
-                .bind(file.hash)
-                .bind(file.kind)
-                .bind(file.allow_crlf)
-                .execute(&mut *tx)
-                .await?
-                .last_insert_rowid();
+        let id = sqlx::query("INSERT INTO files(path,source_hash,splitter) VALUES (?,?,?)")
+            .bind(file.path)
+            .bind(&file.source.hash)
+            .bind(route(file.path))
+            .execute(&mut *tx)
+            .await?
+            .last_insert_rowid();
         for chunk in file.chunks {
             let chunk_id = sqlx::query("INSERT INTO chunks(file_id,start_byte,end_byte,start_line,start_column,end_line,end_column,source_hash) VALUES (?,?,?,?,?,?,?,?)")
                 .bind(id).bind(chunk.start_byte as i64).bind(chunk.end_byte as i64)
@@ -477,22 +320,21 @@ async fn build(
                 .await?;
         }
     }
-    sqlx::query("INSERT INTO index_config(id,fingerprint,config_json,source_kind,source_revision,generation) VALUES (1,?,?,?,?,1)
-        ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,config_json=excluded.config_json,source_kind=excluded.source_kind,source_revision=excluded.source_revision,generation=index_config.generation+1")
-        .bind(pipeline.fingerprint()?).bind(serde_json::to_string(pipeline)?).bind(&summary.source).bind(&snapshot.tree).execute(&mut *tx).await?;
-    summary.chunks = usize::try_from(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM chunks")
-            .fetch_one(&mut *tx)
-            .await?,
-    )?;
+    sqlx::query("INSERT INTO index_config(id,fingerprint,config_json,source_kind,source_revision,generation) VALUES (1,?,?,'worktree',NULL,1)
+        ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,config_json=excluded.config_json,source_kind='worktree',source_revision=NULL,generation=index_config.generation+1")
+        .bind(pipeline.fingerprint()?).bind(serde_json::to_string(pipeline)?).execute(&mut *tx).await?;
     tx.commit().await?;
-    Ok(summary)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, process::Command, rc::Rc};
+    use std::{
+        fs,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
     use tokenizers::{
         models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace, Tokenizer,
     };
@@ -510,17 +352,7 @@ mod tests {
         );
     }
 
-    struct Fake(Rc<Cell<usize>>);
-    impl Encoder for Fake {
-        fn encode(&mut self, _: &str) -> Result<Vec<f32>> {
-            self.0.set(self.0.get() + 1);
-            let mut vector = vec![0.0; 384];
-            vector[0] = 1.0;
-            Ok(vector)
-        }
-    }
-
-    fn chunker() -> Chunker {
+    fn tokenizer() -> Tokenizer {
         let model = WordLevel::builder()
             .vocab([("[UNK]".to_owned(), 0)].into_iter().collect())
             .unk_token("[UNK]".to_owned())
@@ -528,90 +360,246 @@ mod tests {
             .unwrap();
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(Whitespace));
-        Chunker::new(tokenizer, 480, 32).unwrap()
+        tokenizer
+    }
+
+    async fn generation(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT generation FROM index_config")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_unlocks_even_while_a_child_holds_a_duplicate_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.lock");
+        let file = File::create(&path).unwrap();
+        file.try_lock().unwrap();
+        let guard = RefreshLock(file);
+        let inherited = guard.0.try_clone().unwrap();
+        let next = File::options().write(true).open(path).unwrap();
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        next.try_lock().unwrap();
+        drop(inherited);
     }
 
     #[tokio::test]
-    async fn unchanged_blob_tracks_staged_eol_rules_without_reencoding() {
+    async fn parallel_indexing_deduplicates_orders_and_aborts_before_writing() {
+        use std::{
+            collections::HashSet,
+            sync::{Condvar, Mutex},
+            time::Duration,
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         git(&root, &["init", "-q"]);
-        git(&root, &["config", "core.autocrlf", "false"]);
-        git(&root, &["config", "core.safecrlf", "false"]);
-        let path = root.join("guide.md");
-        let lf = "# Guide\n\n中文 text.\n";
-        let crlf = lf.replace('\n', "\r\n");
+        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let config = Pipeline::new(
-            ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap(),
-            480,
-            32,
-        );
-        let chunker = chunker();
-        let progress = Progress::new(true);
-        let calls = Rc::new(Cell::new(0));
-        let mut factory = || Ok(Box::new(Fake(calls.clone())) as Box<dyn Encoder>);
-        let mut query = vec![0.0; 384];
-        query[0] = 1.0;
-        for (staged, rule, auto, matches) in [
-            (false, "text eol=crlf", false, false),
-            (true, "text eol=crlf", false, true),
-            (true, "-text", true, false),
-            (true, "", true, true),
-            (true, "", false, false),
-            (true, "text=auto", false, true),
-            (false, "text=auto", false, false),
-        ] {
-            git(
-                &root,
-                &[
-                    "config",
-                    "core.autocrlf",
-                    if auto { "true" } else { "false" },
-                ],
-            );
-            fs::write(
-                root.join(".gitattributes"),
-                format!("*.md den-knowledge {rule}\n"),
-            )
+        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
             .unwrap();
-            fs::write(&path, lf).unwrap();
-            git(&root, &["add", ".gitattributes", "guide.md"]);
-            let snapshot = Snapshot::capture(&root, staged).unwrap();
-            let settings = BuildConfig {
-                pipeline: &config,
-                chunker: Some(&chunker),
-                force: false,
-            };
-            build(&pool, &root, &snapshot, settings, &progress, &mut factory)
-                .await
-                .unwrap();
-            assert_eq!(calls.get(), 1);
-            let hit = database::nearest(&pool, &query, 1)
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
-            assert_eq!(hit.file_hash, hash(lf.as_bytes()));
-            assert!(serde_json::to_value(&hit)
-                .unwrap()
-                .get("allow_crlf")
-                .is_none());
-            fs::write(&path, &crlf).unwrap();
-            let result = database::read_source(&root, &hit);
-            assert_eq!(
-                result.is_ok(),
-                matches,
-                "staged={staged}, {rule}, autocrlf={auto}"
-            );
-            if matches {
-                assert_eq!(result.unwrap(), lf);
-            }
-            fs::write(&path, format!("{crlf}extra")).unwrap();
-            assert!(database::read_source(&root, &hit).is_err());
+        let options = RefreshOptions {
+            workers: Some(&workers),
+            ..Default::default()
+        };
+        let make_chunker = |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap);
+        let vector = |i: usize| {
+            let mut v = vec![0.0; 384];
+            v[i] = 1.0;
+            v
+        };
+        for i in 0..8 {
+            fs::write(root.join(format!("{i:02}.txt")), (i % 4).to_string()).unwrap();
         }
+
+        let calls = AtomicUsize::new(0);
+        let started = Mutex::new(HashSet::new());
+        let ready = Condvar::new();
+        refresh(&pool, &root, &reference, options, make_chunker, |text| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            // Require real overlap without a timing comparison or a barrier
+            // that could hang forever if the implementation becomes serial.
+            let mut seen = started.lock().unwrap();
+            if seen.insert(std::thread::current().id()) {
+                ready.notify_all();
+                let (seen, _) = ready
+                    .wait_timeout_while(seen, Duration::from_secs(5), |s| s.len() < 2)
+                    .unwrap();
+                ensure!(seen.len() == 2, "expected two concurrent encoders");
+            }
+            Ok(vector(text.parse()?))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        let rows = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT f.path, v.embedding FROM files f JOIN chunks c ON f.id = c.file_id
+             JOIN chunk_vectors v ON v.chunk_id = c.id ORDER BY f.id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 8);
+        for (i, (path, blob)) in rows.into_iter().enumerate() {
+            assert_eq!(path, format!("{i:02}.txt"));
+            assert_eq!(blob, database::vector_blob(&vector(i % 4)).unwrap());
+        }
+
+        // Changing the thread limit must preserve the exact same index.
+        refresh(
+            &pool,
+            &root,
+            &reference,
+            RefreshOptions::default(),
+            |_, _| panic!("unexpected split"),
+            |_| panic!("unexpected embedding"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(generation(&pool).await, 1);
+
+        for i in 0..4 {
+            fs::write(root.join(format!("{i:02}.txt")), format!("changed {i}")).unwrap();
+        }
+        let result = refresh(&pool, &root, &reference, options, make_chunker, |text| {
+            ensure!(text != "changed 1", "inference failed");
+            Ok(vector(0))
+        })
+        .await;
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("inference failed"), "{err}");
+        assert_eq!(generation(&pool).await, 1);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_matching_vectors_across_renames_and_publishes_only_the_final_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
+        fs::write(root.join("a.txt"), "original").unwrap();
+        fs::write(root.join("b.txt"), "shared").unwrap();
+        let pool = database::open(&root.join(".den/index.sqlite"))
+            .await
+            .unwrap();
+        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let make_chunker = |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap);
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let options = RefreshOptions {
+            workers: Some(&workers),
+            ..Default::default()
+        };
+
+        let calls = AtomicUsize::new(0);
+        let snapshot = refresh(&pool, &root, &reference, options, make_chunker, |text| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let mut vector = vec![0.0; 384];
+            match text {
+                "original" => {
+                    fs::write(root.join("a.txt"), "final")?;
+                    fs::rename(root.join("b.txt"), root.join("renamed.txt"))?;
+                    fs::write(root.join("copy.txt"), "shared")?;
+                    vector[0] = 1.0;
+                }
+                "shared" => vector[1] = 1.0,
+                "final" => vector[2] = 1.0,
+                _ => panic!("unexpected chunk {text}"),
+            }
+            Ok(vector)
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(generation(&pool).await, 1);
+        assert_eq!(snapshot.files["a.txt"].text, "final");
+        assert!(!snapshot.files.contains_key("b.txt"));
+        let mut query = vec![0.0; 384];
+        query[2] = 1.0;
+        let hits = database::nearest(&pool, &query, 10).await.unwrap();
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].path, "a.txt");
+        assert_eq!(hits[0].distance, 0.0);
+        for hit in hits {
+            assert_eq!(hit.file_hash, snapshot.files[&hit.path].hash);
+        }
+
+        // A later request can still reuse a renamed chunk from the active index.
+        fs::rename(root.join("a.txt"), root.join("new.txt")).unwrap();
+        let snapshot = refresh(&pool, &root, &reference, options, make_chunker, |_| {
+            panic!("renamed file unexpectedly re-encoded")
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot.files["new.txt"].text, "final");
+        assert_eq!(generation(&pool).await, 2);
+        assert_eq!(
+            database::nearest(&pool, &query, 1).await.unwrap()[0].path,
+            "new.txt"
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_initial_pin_does_not_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
+        fs::write(root.join("a.txt"), "content").unwrap();
+        let pool = database::open(&root.join(".den/index.sqlite"))
+            .await
+            .unwrap();
+        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let pin = root.join(".den/model.json");
+        let make_chunker = |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap);
+        let result = refresh(
+            &pool,
+            &root,
+            &reference,
+            RefreshOptions::default(),
+            make_chunker,
+            |_| {
+                fs::create_dir(&pin)?;
+                Ok(vec![1.0; 384])
+            },
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("model.json"));
+        for table in ["index_config", "files", "chunks", "chunk_vectors"] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        fs::remove_dir(&pin).unwrap();
+        refresh(
+            &pool,
+            &root,
+            &reference,
+            RefreshOptions::default(),
+            make_chunker,
+            |_| Ok(vec![1.0; 384]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(generation(&pool).await, 1);
+        assert_eq!(ModelRef::read(&root).unwrap().as_ref(), Some(&reference));
         pool.close().await;
     }
 
@@ -621,129 +609,153 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         git(&root, &["init", "-q"]);
         fs::write(root.join(".gitattributes"), "*.md den-knowledge\n").unwrap();
-        fs::write(
-            root.join("guide.md"),
-            "# Guide\n\nGit is the source of truth.\n",
-        )
-        .unwrap();
-        git(&root, &["add", "."]);
+        let path = root.join("guide.md");
+        let content = "# Guide\n\nGit is the source of truth.\n";
+        fs::write(&path, content).unwrap();
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let config = Pipeline::new(
-            ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap(),
-            480,
-            32,
-        );
-        let chunker = chunker();
-        let settings = BuildConfig {
-            pipeline: &config,
-            chunker: Some(&chunker),
-            force: false,
-        };
-        let progress = Progress::new(true);
-        let calls = Rc::new(Cell::new(0));
-        let mut factory = || Ok(Box::new(Fake(calls.clone())) as Box<dyn Encoder>);
-        let snapshot = Snapshot::capture(&root, false).unwrap();
-        let first = build(&pool, &root, &snapshot, settings, &progress, &mut factory)
-            .await
-            .unwrap();
-        assert_eq!(first.added, 1);
-        assert_eq!(first.embedded, 1);
+        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let model = root.join("tokenizer.json");
+        tokenizer().save(&model, false).unwrap();
+        let calls = AtomicUsize::new(0);
         let mut query = vec![0.0; 384];
         query[0] = 1.0;
+        let fake = |_: &str| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(query.clone())
+        };
+        let make_chunker = |tokens, overlap| Chunker::from_file(&model, tokens, overlap);
+        let run = |chunk_tokens| {
+            refresh(
+                &pool,
+                &root,
+                &reference,
+                RefreshOptions {
+                    chunk_tokens,
+                    ..Default::default()
+                },
+                make_chunker,
+                fake,
+            )
+        };
+        run(None).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
         let hits = database::nearest(&pool, &query, 5).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert!(database::read_candidate(&root, &hits[0])
             .unwrap()
             .contains("source of truth"));
-        let second = build(&pool, &root, &snapshot, settings, &progress, &mut factory)
+
+        run(None).await.unwrap();
+        assert_eq!(generation(&pool).await, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Forced rebuild on pipeline change, then preserve explicit settings.
+        run(Some(480)).await.unwrap();
+        run(None).await.unwrap();
+        assert_eq!(generation(&pool).await, 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        sqlx::query("UPDATE index_config SET source_kind='staged',source_revision='old'")
+            .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(second.unchanged, 1);
-        assert_eq!(calls.get(), 1);
+        run(None).await.unwrap();
+        let kind: (String, Option<String>) =
+            sqlx::query_as("SELECT source_kind,source_revision FROM index_config")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kind, ("worktree".into(), None));
+        assert_eq!(generation(&pool).await, 3);
 
         // Leading blank lines alter positions and file hash, but not chunk text.
-        fs::write(
-            root.join("guide.md"),
-            "\n\n# Guide\n\nGit is the source of truth.\n",
-        )
-        .unwrap();
+        fs::write(&path, format!("\n\n{content}")).unwrap();
         assert!(database::read_candidate(&root, &hits[0]).is_err());
-        let snapshot = Snapshot::capture(&root, false).unwrap();
-        let moved = build(&pool, &root, &snapshot, settings, &progress, &mut factory)
-            .await
-            .unwrap();
-        assert_eq!(moved.updated, 1);
-        assert_eq!(moved.embedded, 0);
-        assert_eq!(moved.reused, 1);
+        run(None).await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         let hits = database::nearest(&pool, &query, 5).await.unwrap();
         assert_eq!(hits[0].start_line, 3);
 
-        let generation: i64 = sqlx::query_scalar("SELECT generation FROM index_config")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        fs::write(root.join("guide.md"), "new content requiring new vectors\n").unwrap();
-        let snapshot = Snapshot::capture(&root, false).unwrap();
-        let mut failing =
-            || -> Result<Box<dyn Encoder>> { anyhow::bail!("simulated inference failure") };
-        assert!(
-            build(&pool, &root, &snapshot, settings, &progress, &mut failing)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT generation FROM index_config")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            generation
-        );
+        fs::write(&path, "new content requiring new vectors\n").unwrap();
+        let failures = AtomicUsize::new(0);
+        let failure = refresh(
+            &pool,
+            &root,
+            &reference,
+            RefreshOptions::default(),
+            make_chunker,
+            |_| {
+                failures.fetch_add(1, Ordering::Relaxed);
+                anyhow::bail!("simulated inference failure")
+            },
+        )
+        .await;
+        assert!(failure.is_err());
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        assert_eq!(generation(&pool).await, 4);
         assert_eq!(
             database::nearest(&pool, &query, 5).await.unwrap()[0].chunk_hash,
             hits[0].chunk_hash
         );
 
-        // A source modified after freezing must not publish even if encoding succeeds.
-        fs::write(
-            root.join("guide.md"),
-            "changed during the index operation\n",
+        // Fail after replacing files and vec0 rows, before the generation advances.
+        sqlx::query(
+            "CREATE TRIGGER reject_publish BEFORE UPDATE ON index_config
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
         )
+        .execute(&pool)
+        .await
         .unwrap();
-        assert!(
-            build(&pool, &root, &snapshot, settings, &progress, &mut factory)
-                .await
-                .is_err()
-        );
+        let before = calls.load(Ordering::Relaxed);
+        let error = run(None).await.unwrap_err().to_string();
+        assert!(error.contains("simulated write failure"), "{error}");
+        assert_eq!(calls.load(Ordering::Relaxed), before + 1);
+        assert_eq!(generation(&pool).await, 4);
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT generation FROM index_config")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            generation
+            database::nearest(&pool, &query, 5).await.unwrap()[0].chunk_hash,
+            hits[0].chunk_hash
         );
-        fs::remove_file(root.join("guide.md")).unwrap();
-        let snapshot = Snapshot::capture(&root, false).unwrap();
-        let removed = build(&pool, &root, &snapshot, settings, &progress, &mut factory)
+        sqlx::query("DROP TRIGGER reject_publish")
+            .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(removed.deleted, 1);
-        assert_eq!(removed.chunks, 0);
+
+        let edits = AtomicUsize::new(0);
+        let changed = refresh(
+            &pool,
+            &root,
+            &reference,
+            RefreshOptions::default(),
+            make_chunker,
+            |text| {
+                let revision = edits.fetch_add(1, Ordering::Relaxed) + 1;
+                fs::write(&path, format!("revision {revision}"))?;
+                fake(text)
+            },
+        )
+        .await;
+        assert!(changed.unwrap_err().to_string().contains("source changed"));
+        assert_eq!(edits.load(Ordering::Relaxed), 2);
+        assert_eq!(generation(&pool).await, 4);
+        assert_eq!(
+            database::nearest(&pool, &query, 5).await.unwrap()[0].chunk_hash,
+            hits[0].chunk_hash
+        );
+        let snapshot = run(None).await.unwrap();
+        assert_eq!(snapshot.files["guide.md"].text, "revision 2");
+        assert_eq!(generation(&pool).await, 5);
+        let hits = database::nearest(&pool, &query, 5).await.unwrap();
+        assert_eq!(
+            database::read_candidate(&root, &hits[0]).unwrap(),
+            "revision 2"
+        );
+        fs::remove_file(&path).unwrap();
+        run(None).await.unwrap();
         assert!(database::nearest(&pool, &query, 5)
             .await
             .unwrap()
             .is_empty());
-        let different = Pipeline {
-            overlap: 0,
-            ..config
-        };
-        assert!(needs_chunker(&pool, &snapshot, &different, false)
-            .await
-            .is_err());
-        assert!(needs_chunker(&pool, &snapshot, &different, true)
-            .await
-            .is_ok());
         pool.close().await;
     }
 }

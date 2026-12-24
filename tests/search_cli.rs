@@ -1,4 +1,4 @@
-//! Run with `cargo test --test search_cli -- --ignored` to exercise the real worker.
+//! Run with `cargo test --test search_cli -- --ignored --test-threads=1` to exercise the real worker.
 #![cfg(all(any(unix, windows), feature = "bekko"))]
 
 use std::{
@@ -123,7 +123,7 @@ fn invalid_project_reference_reports_the_child_error() {
     run(root, "git", &["init", "-q"]);
     fs::create_dir(root.join(".den")).unwrap();
     fs::write(root.join(".den/model.json"), "invalid").unwrap();
-    let out = command(root, DEN, &["index"]).output().unwrap();
+    let out = command(root, DEN, &["search", "test"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("model"), "{stderr}");
@@ -131,119 +131,420 @@ fn invalid_project_reference_reports_the_child_error() {
 }
 
 #[test]
-#[ignore = "runs the Git hook with the pinned Bekko model and ONNX Runtime"]
-fn git_hook_indexes_the_active_index_and_accepts_crlf_checkout() {
+fn removed_commands_cannot_change_git_hooks_or_initialize_a_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, "git", &["init", "-q"]);
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "custom hook").unwrap();
+    for args in [
+        &["index"][..],
+        &["index", "--staged"],
+        &["install-hook", "--force"],
+    ] {
+        let out = command(root, DEN, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"));
+    }
+    assert_eq!(fs::read_to_string(hook).unwrap(), "custom hook");
+    assert!(!root.join(".den").exists());
+}
+
+#[test]
+#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+fn search_follows_working_files_without_changing_staged_blobs() {
     let dir = tempfile::Builder::new()
         .prefix("den's 验收 ")
         .tempdir()
         .unwrap();
     let root = dir.path();
-    let path = "docs/decisions.md";
-    let query = "The pre-commit integration must read the exact staged blob";
-    let source = include_str!("../docs/decisions.md").replace("\r\n", "\n");
+    let _worker = Worker(root);
+    let path = "docs/draft.md";
+    let draft = root.join(path);
     run(root, "git", &["init", "-q"]);
-    run(root, "git", &["config", "core.hooksPath", ".git/hooks"]);
     run(root, "git", &["config", "core.autocrlf", "true"]);
     run(root, "git", &["config", "core.safecrlf", "false"]);
-    let _worker = Worker(root);
-    // Exercise quoting of the executable path as well as the repository path.
-    let binary = root.join(format!("den test{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(DEN, &binary).is_err() {
-        fs::copy(DEN, &binary).unwrap();
-    }
-    run(root, binary.to_str().unwrap(), &["install-hook"]);
-    fs::write(
-        root.join(".gitattributes"),
-        include_str!("../.gitattributes"),
-    )
-    .unwrap();
     fs::create_dir(root.join("docs")).unwrap();
-    fs::write(root.join(path), &source).unwrap();
-    run(root, "git", &["add", ".gitattributes", path]);
-    assert_eq!(run(root, "git", &["show", ":docs/decisions.md"]), source);
-    fs::write(root.join(path), "Unstaged change\r\n").unwrap();
-    let hook = ["hook", "run", "pre-commit"];
-    run(root, "git", &hook);
+    fs::write(root.join(".gitattributes"), "docs/*.md den-knowledge\n").unwrap();
+    fs::write(root.join(".gitignore"), "docs/ignored.md\n").unwrap();
+    fs::write(root.join("docs/ignored.md"), "ignored").unwrap();
+    let original = "# Timeout\r\n\r\nConnection timeout is 20 seconds.\r\n";
+    fs::write(&draft, original).unwrap();
+    run(root, DEN, &["daemon", "start"]);
+    assert_status_json(root, "ready");
+    assert_eq!(generation(root), None);
     let search = || -> serde_json::Value {
-        serde_json::from_str(&run(root, DEN, &["search", query, "--json"])).unwrap()
+        serde_json::from_str(&run(root, DEN, &["search", "Connection timeout", "--json"])).unwrap()
     };
-    let dirty = search();
-    assert_eq!(dirty["stale_paths"], serde_json::json!([path]));
-    assert_eq!(dirty["results"], serde_json::json!([]));
-    run(root, "git", &["checkout-index", "-f", "--", path]);
-    let checkout = fs::read_to_string(root.join(path)).unwrap();
-    assert_eq!(checkout, source.replace('\n', "\r\n"));
-    let clean = search();
-    assert_eq!(clean["stale_paths"], serde_json::json!([]));
-    let file = &clean["results"][0];
-    assert_eq!(file["path"], path);
-    let hits = file["passages"].as_array().unwrap();
-    assert!(hits
-        .iter()
-        .any(|p| p["text"].as_str().unwrap().contains(query)));
-    for hit in hits {
-        let start = hit["start_byte"].as_u64().unwrap() as usize;
-        let end = hit["end_byte"].as_u64().unwrap() as usize;
-        assert_eq!(hit["text"], &source[start..end]);
-        assert_eq!(hit["file_hash"], den::source::hash(source.as_bytes()));
-        assert_eq!(
-            hit["chunk_hash"],
-            den::source::hash(&source.as_bytes()[start..end])
-        );
+    let check = |source: &str| {
+        let answer = search();
+        assert_eq!(answer["stale_paths"], serde_json::json!([]));
+        assert_eq!(answer["results"].as_array().unwrap().len(), 1, "{answer}");
+        let file = &answer["results"][0];
+        assert_eq!(file["path"], path);
+        let p = &file["passages"][0];
+        let start = p["start_byte"].as_u64().unwrap() as usize;
+        let end = p["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(p["file_hash"], den::source::hash(source.as_bytes()));
+        assert_eq!(p["text"], &source[start..end]);
+        assert!(p["text"]
+            .as_str()
+            .unwrap()
+            .contains(source.lines().last().unwrap()));
+    };
+    check(original);
+    let initial = generation(root).unwrap();
+    check(original);
+    assert_eq!(generation(root), Some(initial));
+    assert!(run(root, "git", &["ls-files"]).is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ignore = root.join(".gitignore");
+        let original_mode = ignore.metadata().unwrap().permissions();
+        fs::set_permissions(&ignore, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&ignore).is_err() {
+            let out = command(root, DEN, &["search", "timeout", "--json"])
+                .output()
+                .unwrap();
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(".gitignore"));
+            assert!(out.stdout.is_empty());
+        }
+        fs::set_permissions(&ignore, original_mode).unwrap();
+        check(original);
+        assert_eq!(generation(root), Some(initial));
+
+        // The worker must notice edits to the target even if the link never changes.
+        fs::rename(&draft, root.join("source.txt")).unwrap();
+        std::os::unix::fs::symlink("../source.txt", &draft).unwrap();
+        check(original);
+        let edited = original.replace("20", "25");
+        fs::write(root.join("source.txt"), &edited).unwrap();
+        check(&edited);
+        fs::remove_file(&draft).unwrap();
+        fs::write(&draft, original).unwrap();
+        check(original);
     }
-    let line = source.lines().position(|s| s.contains(query)).unwrap() + 1;
-    let compact = run(root, DEN, &["search", query, "--compact"]);
-    assert!(compact.contains(&format!("{path}:{line}")), "{compact}");
+    let before_edit = generation(root).unwrap();
+    run(root, "git", &["add", ".gitattributes", path]);
+    let modified = original.replace("20", "30");
+    let file_time = draft.metadata().unwrap().modified().unwrap();
+    fs::write(&draft, &modified).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&draft)
+        .unwrap()
+        .set_modified(file_time)
+        .unwrap();
+    fs::write(root.join(".gitignore"), "docs/*.md\n").unwrap();
+    check(&modified);
+    assert_eq!(generation(root), Some(before_edit + 1));
+    assert_eq!(
+        run(root, "git", &["show", ":docs/draft.md"]),
+        original.replace("\r\n", "\n")
+    );
     #[cfg(windows)]
     assert_eq!(
         run(
             root,
             DEN,
-            &["search", query, "--compact", "--path", r"docs\"]
+            &[
+                "search",
+                "Connection timeout",
+                "--compact",
+                "--path",
+                r"docs\"
+            ]
         ),
-        compact
+        run(
+            root,
+            DEN,
+            &[
+                "search",
+                "Connection timeout",
+                "--compact",
+                "--path",
+                "docs/"
+            ]
+        )
     );
-
-    // Partial commits can supply a temporary index to an already warm worker.
-    // A bad blob in that index must block the hook and leave the old data intact.
-    let alternate = ".git/alternate index";
-    fs::copy(root.join(".git/index"), root.join(alternate)).unwrap();
-    fs::write(root.join(path), b"binary\0data").unwrap();
-    let with_index = |args: &[&str]| {
-        command(root, "git", args)
-            .env("GIT_INDEX_FILE", alternate)
-            .output()
-            .unwrap()
-    };
-    let added = with_index(&["add", path]);
-    assert!(added.status.success(), "{added:?}");
-    fs::write(root.join(path), &checkout).unwrap();
-    let blocked = with_index(&hook);
-    assert!(!blocked.status.success(), "{blocked:?}");
-    assert!(
-        String::from_utf8_lossy(&blocked.stderr).contains("binary content"),
-        "{blocked:?}"
-    );
-    assert_eq!(search(), clean);
-    run(root, "git", &hook);
-    assert_eq!(search(), clean);
-    run(root, "git", &["update-index", "--force-remove", "--", path]);
-    run(root, "git", &hook);
+    fs::write(root.join(".gitattributes"), "docs/*.md -den-knowledge\n").unwrap();
     assert_eq!(search()["results"], serde_json::json!([]));
+    fs::write(root.join(".gitattributes"), "docs/*.md den-knowledge\n").unwrap();
+    check(&modified);
+    fs::remove_file(&draft).unwrap();
+    assert_eq!(search()["results"], serde_json::json!([]));
+}
+
+fn inspect_index<T>(root: &Path, read: impl AsyncFnOnce(&sqlx::SqlitePool) -> T) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let pool = den::database::open(&root.join(".den/index.sqlite"))
+                .await
+                .unwrap();
+            let result = read(&pool).await;
+            pool.close().await;
+            result
+        })
+}
+
+fn generation(root: &Path) -> Option<i64> {
+    inspect_index(root, async |pool| {
+        sqlx::query_scalar("SELECT generation FROM index_config")
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+    })
+}
+
+fn stored_vectors(root: &Path) -> Vec<(String, i64, Vec<u8>)> {
+    inspect_index(root, async |pool| {
+        sqlx::query_as(
+            "SELECT f.path, c.start_byte, v.embedding FROM files f
+             JOIN chunks c ON c.file_id=f.id JOIN chunk_vectors v ON v.chunk_id=c.id
+             ORDER BY f.path, c.start_byte",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    })
+}
+
+#[test]
+#[ignore = "compares serial and parallel indexing with the pinned Bekko model"]
+fn parallel_refresh_preserves_results_and_reuses_the_active_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, "git", &["init", "-q"]);
+    let _worker = Worker(root);
+    let rules = root.join(".gitattributes");
+    let include = "*.md den-knowledge\n";
+    fs::write(&rules, include).unwrap();
+    for i in 0..48 {
+        fs::write(
+            root.join(format!("guide-{i:02}.md")),
+            format!(
+                "# 连接超时排查 {i:02}\n\n配置项 TEST_{i:02} 默认等待 {} 毫秒。{}\n",
+                i + 100,
+                "检查网络连接并重试。".repeat(i % 12)
+            ),
+        )
+        .unwrap();
+    }
+    fs::copy(root.join("guide-00.md"), root.join("duplicate.md")).unwrap();
+    let search = |threads| {
+        run(
+            root,
+            DEN,
+            &[
+                "search",
+                "连接超时",
+                "--json",
+                "-n",
+                "64",
+                "--threads",
+                threads,
+            ],
+        )
+    };
+    let serial = search("1");
+    let serial_vectors = stored_vectors(root);
+    assert_eq!(serial_vectors.len(), 49);
+    let response: serde_json::Value = serde_json::from_str(&serial).unwrap();
+    assert_eq!(response["results"].as_array().unwrap().len(), 49);
+    let initial = generation(root);
+    assert_eq!(search("4"), serial);
+    assert_eq!(generation(root), initial);
+
+    // Drop every active vector so the next request must encode the same corpus again.
+    fs::write(&rules, "").unwrap();
+    let empty: serde_json::Value = serde_json::from_str(&search("4")).unwrap();
+    assert_eq!(empty["results"], serde_json::json!([]));
+    fs::write(&rules, include).unwrap();
+    assert_eq!(search("8"), serial);
+    assert_eq!(stored_vectors(root), serial_vectors);
+
+    let built = generation(root);
+    fs::write(root.join("bad.md"), b"binary\0data").unwrap();
+    let failed = command(root, DEN, &["search", "test", "--threads", "4"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(generation(root), built);
+    fs::remove_file(root.join("bad.md")).unwrap();
+    assert_eq!(search("1"), serial);
+    assert_eq!(generation(root), built);
+}
+
+#[test]
+#[ignore = "runs concurrent inference on the pinned CPU model"]
+fn shared_session_matches_serial_inference() -> anyhow::Result<()> {
+    use den::models::{select_reference, ModelStore};
+
+    let store = ModelStore::new(None)?;
+    let files = store.ensure(&select_reference(&store, None, None)?)?;
+    let runtime = store.ensure_runtime()?.canonicalize()?;
+    ort::init_from(runtime.to_str().unwrap()).commit()?;
+    let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 128, 384)?;
+    let texts = [
+        "BTC_ENABLED".to_owned(),
+        "Basin 能连上但读文件超时怎么排查？".to_owned(),
+        "Check the connection timeout. ".repeat(8),
+        "多个工作区各自使用独立的索引。".repeat(40),
+    ];
+    let embed = |text: &str| {
+        let result = model.embed(text).unwrap();
+        let bits: Vec<_> = result.vector.into_iter().map(f32::to_bits).collect();
+        (result.tokens, result.truncated, bits)
+    };
+    let expected = texts.each_ref().map(|text| embed(text));
+    assert!(expected.last().unwrap().1);
+    // Chunk sizing has its own budget, even on a model capped at 128 tokens.
+    let source = texts.last().unwrap();
+    let chunks = model.chunker(240, 0)?.split("long.txt", source)?;
+    assert!(chunks.len() > 1);
+    assert_eq!(chunks.last().unwrap().end_byte, source.len());
+    assert!(model.embed(&source[..chunks[0].end_byte])?.truncated);
+    assert_eq!(embed(source), *expected.last().unwrap());
+    let start = std::sync::Barrier::new(texts.len());
+    thread::scope(|scope| {
+        for offset in 0..texts.len() {
+            let (texts, expected, start) = (&texts, &expected, &start);
+            scope.spawn(move || {
+                start.wait();
+                for i in 0..texts.len() {
+                    let index = (offset + i) % texts.len();
+                    assert_eq!(embed(&texts[index]), expected[index]);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+fn commit_fixture(root: &Path) {
+    run(
+        root,
+        "git",
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=.git/hooks",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "fixture",
+        ],
+    );
+}
+
+#[test]
+#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+fn running_worker_reconciles_clean_branch_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, "git", &["init", "-q", "-b", "main"]);
+    run(root, "git", &["config", "core.autocrlf", "false"]);
+    fs::write(root.join(".gitignore"), "/.den/\n").unwrap();
+    let rules = root.join(".gitattributes");
+    fs::write(&rules, "*.md den-knowledge\n").unwrap();
+    fs::write(root.join("guide.md"), "Timeout 20").unwrap();
+    fs::write(root.join("old.md"), "Client settings").unwrap();
+    fs::write(root.join("private.md"), "Network details").unwrap();
+    run(root, "git", &["add", "."]);
+    commit_fixture(root);
+    run(root, "git", &["switch", "-qc", "feature"]);
+    fs::write(&rules, "*.md den-knowledge\nprivate.md -den-knowledge\n").unwrap();
+    fs::write(root.join("guide.md"), "Timeout 30").unwrap();
+    fs::rename(root.join("old.md"), root.join("new.md")).unwrap();
+    fs::write(root.join("extra.md"), "Server settings").unwrap();
+    run(root, "git", &["add", "-A"]);
+    commit_fixture(root);
+
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "custom hook").unwrap();
+    let _worker = Worker(root);
+    run(root, DEN, &["daemon", "start"]);
+    for (branch, version, expected) in [
+        ("main", 1, ["guide.md", "old.md", "private.md"]),
+        ("feature", 2, ["extra.md", "guide.md", "new.md"]),
+        ("main", 3, ["guide.md", "old.md", "private.md"]),
+    ] {
+        run(root, "git", &["switch", "-q", branch]);
+        assert!(run(root, "git", &["status", "--porcelain"]).is_empty());
+        assert_status_json(root, "ready");
+        let staged = run(root, "git", &["ls-files", "--stage"]);
+        let json = run(root, DEN, &["search", "timeout", "--json"]);
+        let answer: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(answer["stale_paths"], serde_json::json!([]));
+        let mut paths = Vec::new();
+        for result in answer["results"].as_array().unwrap() {
+            let path = result["path"].as_str().unwrap();
+            let source = fs::read_to_string(root.join(path)).unwrap();
+            let hit = &result["passages"][0];
+            assert_eq!(hit["text"], source);
+            assert_eq!(hit["file_hash"], den::source::hash(source.as_bytes()));
+            paths.push(path);
+        }
+        paths.sort_unstable();
+        assert_eq!(paths, expected);
+        assert_eq!(run(root, DEN, &["search", "timeout", "--json"]), json);
+        assert_eq!(generation(root), Some(version));
+        assert_eq!(run(root, "git", &["ls-files", "--stage"]), staged);
+        assert_eq!(fs::read_to_string(&hook).unwrap(), "custom hook");
+    }
+}
+
+#[test]
+#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+fn linked_worktrees_keep_separate_workers_and_knowledge() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main");
+    let feature = dir.path().join("feature");
+    run(dir.path(), "git", &["init", "-q", "main"]);
+    fs::write(main.join(".gitattributes"), "guide.md den-knowledge\n").unwrap();
+    fs::write(main.join("guide.md"), "Primary workspace").unwrap();
+    run(&main, "git", &["add", ".gitattributes", "guide.md"]);
+    commit_fixture(&main);
+    run(
+        &main,
+        "git",
+        &["worktree", "add", "--detach", "../feature", "HEAD"],
+    );
+    fs::write(feature.join("guide.md"), "Secondary workspace").unwrap();
+    let _main_worker = Worker(&main);
+    let _feature_worker = Worker(&feature);
+    let query = |root: &Path| run(root, DEN, &["search", "workspace", "--full"]);
+    assert!(query(&main).contains("Primary workspace"));
+    assert_stopped(&feature);
+    assert!(query(&feature).contains("Secondary workspace"));
+    assert_eq!(generation(&main), Some(1));
+    assert_eq!(generation(&feature), Some(1));
+    run(&feature, DEN, &["daemon", "stop"]);
+    assert_status_json(&main, "ready");
+    assert!(query(&main).contains("Primary workspace"));
 }
 
 #[test]
 #[ignore = "uses the pinned Bekko model and ONNX Runtime, downloading them if absent"]
-fn search_formats_use_the_same_indexed_git_snapshot() {
+fn search_formats_use_the_same_worktree_content() {
     let dir = tempfile::Builder::new()
         .prefix("den 验收 ")
         .tempdir()
         .unwrap();
     let root = dir.path();
     let path = "docs/decisions.md";
-    // Keep the bytes identical in Git and on disk, including on CRLF checkouts.
     let source = include_str!("../docs/decisions.md").replace("\r\n", "\n");
-    let query = "The pre-commit integration must read the exact staged blob";
+    let query = "Search refreshes this index from saved files before retrieval.";
     run(root, "git", &["init", "-q"]);
     run(root, "git", &["config", "core.autocrlf", "false"]);
     let _worker = Worker(root);
@@ -254,14 +555,12 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
     )
     .unwrap();
     fs::create_dir(root.join("docs")).unwrap();
-    fs::write(root.join(path), &source).unwrap();
+    let staged = source.replace(query, "Staged text for the document verification test.");
+    assert_ne!(staged, source);
+    fs::write(root.join(path), &staged).unwrap();
     run(root, "git", &["add", ".gitattributes", path]);
-    fs::write(root.join(path), "This edit has not been staged.").unwrap();
-
-    let indexed = run(root, DEN, &["index", "--staged", "--json"]);
-    let summary: serde_json::Value = serde_json::from_str(&indexed).unwrap();
-    assert_eq!(summary["source"], "staged");
-    assert_eq!(summary["files"], 1);
+    fs::write(root.join(path), &source).unwrap();
+    let text = run(root, DEN, &["search", query]);
     assert_eq!(
         run(&root.join("docs"), DEN, &["daemon", "status"]).trim(),
         "ready"
@@ -269,13 +568,11 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
     let other = tempfile::tempdir().unwrap();
     run(other.path(), "git", &["init", "-q"]);
     assert_stopped(other.path());
-    let dirty = run(root, DEN, &["search", query, "--json"]);
-    fs::write(root.join(path), &source).unwrap();
-    let text = run(root, DEN, &["search", query]);
     let compact = run(root, DEN, &["search", query, "--compact"]);
     let full = run(root, DEN, &["search", query, "--full"]);
     let debug = run(root, DEN, &["search", query, "--debug"]);
     let json = run(root, DEN, &["search", query, "--json"]);
+    assert_eq!(run(root, "git", &["show", ":docs/decisions.md"]), staged);
     // Simulate a downstream reader exiting early without racing a real `head` process.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
@@ -289,9 +586,6 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
     check_restart(root, path, &source, query, &json);
 
     assert!(closed.success(), "closed output stream: {closed}");
-    let dirty: serde_json::Value = serde_json::from_str(&dirty).unwrap();
-    assert_eq!(dirty["stale_paths"], serde_json::json!([path]));
-    assert_eq!(dirty["results"], serde_json::json!([]));
     let response: serde_json::Value = serde_json::from_str(&json).unwrap();
     let file = &response["results"][0];
     assert_eq!(file["path"], path);
@@ -322,13 +616,18 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
             assert!(!full.contains(hash));
         }
     }
-    let line = source.lines().position(|s| s.contains(query)).unwrap() + 1;
+    // The preview starts at the first body line of the matching section.
+    let line = source
+        .lines()
+        .position(|s| s.starts_with("**Accepted for 0.3.0.**"))
+        .unwrap()
+        + 1;
     assert_eq!(compact.lines().count(), 1, "{compact}");
     assert!(compact.contains("den Decisions"));
     assert!(compact.contains(&format!("{path}:{line}")), "{compact}");
-    assert!(!compact.contains("exact staged blob"));
+    assert!(!compact.contains("Search refreshes this index"));
     assert!(text.contains(&format!("{path}:{line}\n")), "{text}");
-    assert!(text.contains("exact staged blob"), "{text}");
+    assert!(text.contains("Search refreshes this index"), "{text}");
     assert!(!text.contains("distance="));
 }
 
@@ -366,13 +665,9 @@ fn check_restart(root: &Path, path: &str, source: &str, query: &str, json: &str)
         assert_eq!(concurrent.join().unwrap(), json);
     });
     assert_eq!(run(root, DEN, &["status"]).trim(), "ready");
-    let worktree = run(root, DEN, &["index", "--json"]);
-    let summary: serde_json::Value = serde_json::from_str(&worktree).unwrap();
-    assert_eq!(summary["source"], "worktree");
-    assert_eq!(summary["unchanged"], 1);
     // An indexing error must reach the client without restarting the worker.
     fs::write(root.join(path), b"binary\0data").unwrap();
-    let error = command(root, DEN, &["index"]).output().unwrap();
+    let error = command(root, DEN, &["search", "test"]).output().unwrap();
     assert!(!error.status.success());
     let stderr = String::from_utf8_lossy(&error.stderr);
     assert!(stderr.contains("binary content"), "{stderr}");
@@ -418,7 +713,9 @@ fn check_busy_worker(root: &Path) {
             .await
             .unwrap();
         let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let mut index = command(root, DEN, &["index", "--json"])
+        let draft = root.join("docs/busy.md");
+        fs::write(&draft, "A new document forces a write during search.").unwrap();
+        let mut search = command(root, DEN, &["search", "document", "--json"])
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -428,7 +725,7 @@ fn check_busy_worker(root: &Path) {
             if status.trim() == "busy" {
                 break;
             }
-            assert!(index.try_wait().unwrap().is_none(), "index exited early");
+            assert!(search.try_wait().unwrap().is_none(), "search exited early");
             assert!(Instant::now() < deadline, "expected busy, got {status}");
             thread::sleep(Duration::from_millis(25));
         }
@@ -436,7 +733,8 @@ fn check_busy_worker(root: &Path) {
         assert_eq!(run(root, DEN, &["daemon", "status"]).trim(), "busy");
         assert_status_json(root, "busy");
         lock.rollback().await.unwrap();
-        assert!(index.wait().unwrap().success());
+        assert!(search.wait().unwrap().success());
+        fs::remove_file(draft).unwrap();
         pool.close().await;
     });
 }

@@ -190,7 +190,7 @@ fn run(args: Args) -> Result<()> {
     ort::init_from(runtime)
         .with_name("den-bekko-probe")
         .commit()?;
-    let mut backend = Bekko::load(
+    let backend = Bekko::load(
         &model,
         &tokenizer,
         usize::from(args.threads),

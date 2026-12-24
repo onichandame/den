@@ -2,16 +2,24 @@
 
 use crate::{
     ipc::{self, DaemonError, Endpoint},
-    IndexResponse,
+    SearchReply,
 };
 use anyhow::{ensure, Context, Result};
 use den::{
     database,
+    embedding::Bekko,
+    index::{RefreshOptions, MAX_THREADS},
     models::{select_reference, ModelStore},
 };
 use interprocess::local_socket::tokio::{prelude::*, Listener, Stream};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde::Deserialize;
-use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     task::JoinSet,
@@ -55,48 +63,39 @@ pub(super) async fn run(
     // normal operation could make an immediate restart race process teardown.
     drop(initializing);
     let state = DaemonState {
-        model: std::sync::Arc::new(std::sync::Mutex::new(model)),
+        model,
+        workers: Mutex::new(None),
         root,
         pool,
         reference: files.reference,
-        tokenizer: files.tokenizer,
     };
     serve(listener, Arc::new(state)).await
 }
 
 async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Result<Vec<u8>> {
-    if request.method == "index" {
-        let options = den::index::Options {
-            repo: Some(state.root.clone()),
-            staged: request.staged,
-            index_file: request.index_file,
-            all: request.all,
-            json: request.json,
-            data_dir: None,
-            runtime: None,
-            threads: usize::from(request.threads),
-            chunk_tokens: usize::from(request.chunk_tokens),
-            overlap: usize::from(request.overlap),
-        };
-        let encoder = Box::new(DaemonEncoder {
-            model: state.model.clone(),
-        });
-        let summary = den::index::run_with_encoder(
-            options,
-            state.root.clone(),
-            state.pool.clone(),
-            state.reference.clone(),
-            state.tokenizer.clone(),
-            encoder,
-        )
-        .await?;
-        return Ok(serde_json::to_vec(&IndexResponse { summary })?);
-    }
     ensure!(request.method == "search", "unsupported daemon request");
-    let embedding = state.model.lock().unwrap().embed(&request.query)?;
-    let response = den::search::search_with_options(
+    let workers = state.workers(request.threads)?;
+    let snapshot = den::index::refresh(
         &state.pool,
         &state.root,
+        &state.reference,
+        RefreshOptions {
+            workers: workers.as_deref(),
+            chunk_tokens: request.chunk_tokens,
+            overlap: request.overlap,
+        },
+        |tokens, overlap| state.model.chunker(tokens, overlap),
+        |text| {
+            let embedding = state.model.embed(text)?;
+            ensure!(!embedding.truncated, "embedding input was truncated");
+            Ok(embedding.vector)
+        },
+    )
+    .await?;
+    let embedding = state.model.embed(&request.query)?;
+    let response = den::search::search_with_options(
+        &state.pool,
+        &snapshot,
         request.query,
         &embedding.vector,
         den::search::SearchOptions {
@@ -107,28 +106,46 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         },
     )
     .await?;
-    Ok(serde_json::to_vec(&response)?)
+    Ok(serde_json::to_vec(&SearchReply {
+        refreshed: true,
+        response,
+    })?)
 }
 
 struct DaemonState {
-    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
+    model: Bekko,
+    workers: Mutex<Option<Arc<ThreadPool>>>,
     root: PathBuf,
     pool: sqlx::SqlitePool,
     reference: den::models::ModelRef,
-    tokenizer: PathBuf,
 }
 
-struct DaemonEncoder {
-    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
-}
-
-impl den::index::Encoder for DaemonEncoder {
-    fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
-        self.model
-            .lock()
-            .unwrap()
-            .embed(text)
-            .map(|result| result.vector)
+impl DaemonState {
+    // Worker count is per request. Resizing the CPU pool does not invalidate
+    // the session, tokenizer or the index.
+    fn workers(&self, requested: Option<u8>) -> Result<Option<Arc<ThreadPool>>> {
+        let count = requested.map(usize::from).unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(MAX_THREADS)
+        });
+        ensure!(
+            (1..=MAX_THREADS).contains(&count),
+            "threads must be 1..={MAX_THREADS}"
+        );
+        if count == 1 {
+            return Ok(None);
+        }
+        let mut workers = self.workers.lock().unwrap();
+        if workers
+            .as_ref()
+            .is_none_or(|pool| pool.current_num_threads() != count)
+        {
+            *workers = Some(Arc::new(
+                ThreadPoolBuilder::new().num_threads(count).build()?,
+            ));
+        }
+        Ok(workers.clone())
     }
 }
 
@@ -137,34 +154,12 @@ struct DaemonRequestOwned {
     method: String,
     query: String,
     limit: usize,
-    #[serde(default = "default_max_passages")]
     max_passages: usize,
     path: Option<String>,
     json: bool,
-    #[serde(default)]
-    staged: bool,
-    index_file: Option<PathBuf>,
-    #[serde(default)]
-    all: bool,
-    #[serde(default = "default_threads")]
-    threads: u16,
-    #[serde(default = "default_chunk_tokens")]
-    chunk_tokens: u16,
-    #[serde(default = "default_overlap")]
-    overlap: u16,
-}
-
-fn default_threads() -> u16 {
-    1
-}
-fn default_max_passages() -> usize {
-    3
-}
-fn default_chunk_tokens() -> u16 {
-    240
-}
-fn default_overlap() -> u16 {
-    32
+    threads: Option<u8>,
+    chunk_tokens: Option<u16>,
+    overlap: Option<u16>,
 }
 
 #[derive(Deserialize)]

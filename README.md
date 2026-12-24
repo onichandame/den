@@ -2,7 +2,7 @@
 
 *Tired of maintaining documentation in codebase? Me too!*
 
-`den` is a local semantic search engine for Git tracked repository knowledge.
+`den` is a local semantic search engine for documents in a Git worktree.
 
 I believe that documents are doomed to rot. Current approach is all about better organization of docs, hoping that there is a golden rule to prevent the rot.
 
@@ -10,7 +10,24 @@ I believe that documents are written to be found and read. Hence the problem is 
 
 `den` is a local search engine that help you find relevant docs with a simple `den search 'UI decisions'` query.
 
-*TBD: in future release you can use den to track the outdated docs by looking at query frequency.*
+Search refreshes the local index on demand, including selected drafts before
+`git add`. See the [document maintenance roadmap](docs/DOCUMENT_MAINTENANCE.md)
+for the proposed change review workflow.
+
+## Upgrading to 0.3.0
+
+Versions below 1.0.0 are beta and do not promise forward compatibility.
+
+**Breaking change.** This version removes `den index` and `den install-hook`.
+Before replacing den, stop any running worker with `den daemon stop` in
+each worktree and remove any calls to `den index` from automation.
+
+Check `git rev-parse --path-format=absolute --git-path hooks` for a
+`pre-commit` hook. If it is the unmodified den script marked
+`# den-managed-pre-commit-v1`, move it aside. For a custom or shared hook,
+remove only the den invocation and preserve the other checks. Leaving the
+old `den index --staged` call in place can block commits after the upgrade.
+Den never edits hooks on upgrade.
 
 ## Install
 
@@ -57,28 +74,47 @@ AGENTS.md den-knowledge
 docs/*.md den-knowledge
 ```
 
-Add the files to Git before indexing. Untracked files are excluded.
+Save a document under `docs/` and search immediately.
 
 ```sh
-den index --all
 den search "where is the model contract defined"
 ```
 
-The first index or search downloads the pinned model and ONNX Runtime when
-absent. Later use is local. The SQLite index is `.den/index.sqlite`; the
-default chunk limit is 240 tokens.
+Each search checks the current worktree. Den reads saved edits without
+staging anything. Git's standard ignore rules apply only to untracked files.
+Keep `/.den/` in your project's `.gitignore` to exclude local state from Git.
 
-## Daemon and hook
+Den uses `git check-attr` to select files. If you delete a tracked
+`.gitattributes` file, Git can still use its staged copy. To deselect
+documents immediately, edit the rule in place or set `-den-knowledge`.
 
-`search` and `index` automatically start a background worker for the
-repository. To warm it up before your first query, run `den daemon start`.
+For a selected file symlink, den searches the target's saved text and
+reports the link path. This also works with Git's `core.symlinks=false`
+checkout files. The target must be a regular file in this worktree. It
+does not need its own attribute. Broken links, cycles, ignored untracked
+targets and files under `.git/` or `.den/` are skipped.
+
+If Git reports problems listing paths or reading selection rules, den
+stops the search and retains the previous index. Correct the reported
+problem and search again.
+
+If den detects a save while preparing an update, it checks the worktree
+again and retries the refresh once. If the files keep changing, wait for
+edits to finish and search again. Changes made after the final check can
+appear on the next search.
+
+## Daemon
+
+Each worktree gets a separate background worker and `.den/index.sqlite`.
+The first search starts the worker and builds the index. Starting the worker
+loads the pinned model and ONNX Runtime, downloading them if absent.
+Use `den daemon start` to warm it up without indexing any documents.
 The worker exits after 30 minutes of inactivity.
 
 ```sh
 den daemon start
 den daemon status
 den daemon stop
-den install-hook
 ```
 
 `den status` and `den daemon status` print `ready` when the worker is idle
@@ -93,30 +129,22 @@ worker responds, just as it does on Windows. In scripts or service managers
 that supervise the process, use `den daemon start --foreground`. Stop an
 existing worker before starting a foreground session for diagnostics.
 
-Run `den install-hook` once per clone. The pre-commit hook indexes the
-staged Git content and blocks the commit if indexing fails. It records
-the absolute path to den. After moving the executable, use
-`den install-hook --force` to update a den-managed hook.
-
-Den follows Git's hooks directory, including `core.hooksPath`. If a
-different hook already exists or the directory is outside the worktree
-and its Git directory, den prints the script for manual integration and
-leaves the existing setup alone.
-
-Versions below `1.0.0` are beta and do not promise forward compatibility.
-
 ## Configuration
 
-`den index --staged` reads staged blobs; ordinary `index` reads the working
-copies of tracked files. `--all` forces rebuilding the selected content.
+`den search "query" --threads 4` limits parallel indexing to four workers
+for this request. The default uses the available CPU count, capped at eight.
+Use `--threads 1` for serial indexing. Changing the limit keeps the current
+index and does not trigger a rebuild.
 
-If Git converts CRLF to LF when staging a text file, a CRLF checkout
-can still match that staged index. The file must match the indexed hash
-after the line ending conversion. Other unstaged edits still make the
-file stale. For staged results, JSON text, hashes and byte offsets refer
-to the Git blob. Use `start_line` to jump to the corresponding checkout
-line, since CRLF adds an extra byte per line. Worktree indexes use the
-checkout's original bytes.
+All indexing threads in a worktree share one CPU model session.
+Each thread supplies its own tensors. The daemon uses the same session
+for search queries, regardless of the thread limit.
+
+`den search --chunk-tokens 240 --overlap 32 "query"` uses the defaults for
+a new index. Subsequent searches reuse the index settings unless overridden.
+Changing these values can require reprocessing the selected documents.
+JSON excerpts, hashes and byte offsets refer to the bytes in the worktree,
+including CRLF line endings where present.
 
 ## Reading search results
 
@@ -154,8 +182,7 @@ and piped output retain the full path.
 Full and debug output show the complete merged passages
 in relevance order. They preserve Markdown syntax, indentation and blank
 lines. CRLF line endings become LF, and terminal control characters are
-sanitized. Files with changed hashes are filtered out. Run `den index`
-to refresh them.
+sanitized.
 
 Overlapping or touching matches merge into one passage. Its distance is the
 best matching chunk's distance (lower is better). Its `chunk_hash` covers
@@ -183,12 +210,6 @@ Set `NO_COLOR` to suppress colors and hyperlinks while keeping the terminal
 layout. Redirecting or piping stdout keeps plain previews with Markdown
 syntax and no terminal escapes. Use `--json` for complete source excerpts.
 
-After upgrading, run `den daemon stop` in each repository with an older
-worker. The next worker migrates the local index automatically. For an
-existing staged index, run `den index --staged` once to record Git's
-line ending rules, or let the next pre-commit hook do it. Unchanged
-content keeps its vectors.
-
 ## Storage and releases
 
 Model and runtime files persist in the platform user data directory
@@ -203,17 +224,11 @@ in `Cargo.toml`. Linux binaries require glibc. Build from source with
 
 ### Windows Git integration
 
-The worker starts on demand and uses a local named pipe. From PowerShell,
-run these commands in the clone after adding the tracked documents and
-`.gitattributes` to Git.
+The worker uses a local named pipe. From PowerShell in the worktree, run
 
 ```powershell
-den install-hook
-den index --staged
-den search "what happens during commit" --path 'docs\'
+den search "where is the model contract defined" --path 'docs\'
 ```
 
-The hook uses the shell bundled with Git for Windows. Both `docs\` and
-`docs/` work as Windows search prefixes. Results use Git's forward slashes.
-Keep the executable in a stable location so Git can launch it from other
-terminals and editors.
+Both `docs\` and `docs/` work as Windows search prefixes. Results use Git's
+forward slashes.

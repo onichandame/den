@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     let files = ModelStore::new(args.data_dir.as_deref())?.ensure(&reference)?;
     let runtime = args.runtime.canonicalize()?;
     ort::init_from(runtime.to_str().context("runtime path must be UTF-8")?).commit()?;
-    let mut model = Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
+    let model = Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
     let embedding = model.embed(&args.query)?;
     let pool = database::open(&root.join(".den/index.sqlite")).await?;
     for candidate in database::nearest(&pool, &embedding.vector, 5).await? {

@@ -21,10 +21,8 @@ use std::{
 #[command(
     name = "den",
     version,
-    about = "Local-first semantic search and Git index management",
-    long_about = "Den indexes Git-tracked knowledge files locally and provides\n\
-                  semantic search for agents and users. The index is a\n\
-                  rebuildable derivative; Git remains the source of truth.",
+    about = "Local-first semantic search for Git worktrees",
+    long_about = "Den refreshes the local semantic index on each search. Select worktree files, including untracked drafts, with the den-knowledge Git attribute.",
     arg_required_else_help = true,
     disable_help_subcommand = false
 )]
@@ -40,13 +38,7 @@ enum Command {
         #[command(subcommand)]
         command: ModelCommand,
     },
-    /// Install or inspect the repository pre-commit hook.
-    InstallHook(InstallHookArgs),
-
-    /// Index tracked knowledge files from the current checkout or staged tree.
-    Index(IndexArgs),
-
-    /// Search the local index and print ranked document excerpts.
+    /// Refresh the worktree index and print ranked document excerpts.
     Search(SearchArgs),
 
     /// Run the persistent local embedding worker.
@@ -113,56 +105,6 @@ enum ModelCommand {
 }
 
 #[derive(Debug, Args)]
-struct InstallHookArgs {
-    /// Repository root. Defaults to discovery from the current directory.
-    #[arg(long, value_name = "PATH")]
-    repo: Option<String>,
-
-    /// Replace an existing den-managed hook instead of refusing to overwrite it.
-    #[arg(long)]
-    force: bool,
-}
-
-#[derive(Debug, Args)]
-struct IndexArgs {
-    /// Read exact staged blobs instead of worktree files.
-    #[arg(long, conflicts_with = "all")]
-    staged: bool,
-
-    /// Re-index all files selected by the den Git attribute.
-    #[arg(long)]
-    all: bool,
-
-    /// Repository root. Defaults to discovery from the current directory.
-    #[arg(long, value_name = "PATH")]
-    repo: Option<String>,
-
-    /// Print machine-readable JSON instead of terminal progress output.
-    #[arg(long)]
-    json: bool,
-
-    /// Persistent model data root; defaults to the standard user data directory.
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-
-    /// ONNX Runtime shared library. If omitted, use the unique runtime under the den data directory.
-    #[arg(long)]
-    runtime: Option<PathBuf>,
-
-    /// CPU inference threads.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
-    threads: u16,
-
-    /// Maximum content tokens per chunk, excluding model special tokens.
-    #[arg(long, default_value_t = 240, value_parser = clap::value_parser!(u16).range(8..=510))]
-    chunk_tokens: u16,
-
-    /// Target overlap budget for adjacent chunks; must be below min(256, chunk-tokens).
-    #[arg(long, default_value_t = 32)]
-    overlap: u16,
-}
-
-#[derive(Debug, Args)]
 struct SearchArgs {
     /// Query to match by semantic similarity.
     #[arg(value_name = "QUERY", required = true)]
@@ -212,9 +154,17 @@ struct SearchArgs {
     #[arg(long)]
     runtime: Option<PathBuf>,
 
-    /// CPU inference threads.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
-    threads: u16,
+    /// Maximum indexing threads (1..8). Defaults to available CPUs, up to 8.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=den::index::MAX_THREADS as i64))]
+    threads: Option<u8>,
+
+    /// Maximum content tokens per chunk (8..510). Reuse the index setting or start at 240.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(8..=510))]
+    chunk_tokens: Option<u16>,
+
+    /// Chunk overlap below min(256, chunk-tokens). Reuse the index setting or start at 32.
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=255))]
+    overlap: Option<u16>,
 }
 
 fn parse_file_limit(value: &str) -> Result<usize, String> {
@@ -274,24 +224,6 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        Command::InstallHook(args) => {
-            let root = repository(args.repo.as_deref().map(Path::new))?;
-            den::hook::install(&root, args.force)?;
-        }
-        Command::Index(args) => {
-            let json = args.json;
-            let summary = index_via_daemon(args).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&summary)?);
-            } else {
-                println!(
-                    "Indexed {} files / {} chunks ({}) in {} ms",
-                    summary.files, summary.chunks, summary.source, summary.elapsed_ms
-                );
-                println!("Files: +{} ~{} -{}, {} unchanged | Vectors: {} encoded, {} reused | Text splitter: {} files",
-                    summary.added, summary.updated, summary.deleted, summary.unchanged, summary.embedded, summary.reused, summary.text_files);
-            }
-        }
         Command::Search(args) => search(args).await?,
         Command::Daemon { command } => daemon(command).await?,
         Command::Status(args) => {
@@ -299,31 +231,6 @@ async fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
-    let root = repository(args.repo.as_deref().map(Path::new))?;
-    let request = DaemonRequest {
-        method: "index",
-        query: "",
-        limit: 0,
-        max_passages: 3,
-        path: None,
-        json: args.json,
-        staged: args.staged,
-        index_file: args
-            .staged
-            .then(|| den::source::git_path(&root, &["--git-path", "index"]))
-            .transpose()?,
-        all: args.all,
-        threads: args.threads,
-        chunk_tokens: args.chunk_tokens,
-        overlap: args.overlap,
-    };
-    let client = worker::connect(&root, args.data_dir.as_deref(), args.runtime.as_deref()).await?;
-    Ok(ipc::exchange::<IndexResponse>(client, &request)
-        .await?
-        .summary)
 }
 
 async fn search(args: SearchArgs) -> Result<()> {
@@ -338,16 +245,17 @@ async fn search(args: SearchArgs) -> Result<()> {
         // The worker uses this existing field to request complete merged ranges.
         // Formatting (including JSON serialization) stays in the client.
         json: args.json || args.full || args.debug,
-        staged: false,
-        index_file: None,
-        all: false,
         threads: args.threads,
-        chunk_tokens: 240,
-        overlap: 32,
+        chunk_tokens: args.chunk_tokens,
+        overlap: args.overlap,
     };
     let client = worker::connect(&root, args.data_dir.as_deref(), args.runtime.as_deref()).await?;
-    let response = ipc::exchange(client, &request).await?;
-    print_response(&response, &args, started.elapsed(), &root)
+    let reply: SearchReply = ipc::exchange(client, &request).await?;
+    anyhow::ensure!(
+        reply.refreshed,
+        "older daemon did not refresh the index; run `den daemon stop` and search again"
+    );
+    print_response(&reply.response, &args, started.elapsed(), &root)
 }
 
 async fn daemon(command: DaemonCommand) -> Result<()> {
@@ -410,7 +318,7 @@ fn print_response(
     }
     if !response.stale_paths.is_empty() {
         eprintln!(
-            "warning: {} stale result(s) were filtered; run `den index`",
+            "warning: {} stale result(s) were filtered; retry the search",
             response.stale_paths.len()
         );
     }
@@ -425,12 +333,12 @@ struct DaemonRequest<'a> {
     max_passages: usize,
     path: Option<String>,
     json: bool,
-    staged: bool,
-    index_file: Option<PathBuf>,
-    all: bool,
-    threads: u16,
-    chunk_tokens: u16,
-    overlap: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threads: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_tokens: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overlap: Option<u16>,
 }
 
 impl DaemonRequest<'static> {
@@ -442,19 +350,20 @@ impl DaemonRequest<'static> {
             max_passages: 3,
             path: None,
             json: false,
-            staged: false,
-            index_file: None,
-            all: false,
-            threads: 1,
-            chunk_tokens: 240,
-            overlap: 32,
+            threads: None,
+            chunk_tokens: None,
+            overlap: None,
         }
     }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct IndexResponse {
-    summary: den::index::Summary,
+struct SearchReply {
+    // A pre-refresh worker may still be listening after a binary upgrade.
+    #[serde(default)]
+    refreshed: bool,
+    #[serde(flatten)]
+    response: SearchResponse,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -516,8 +425,35 @@ mod tests {
     }
 
     #[test]
-    fn open_is_not_a_supported_command() {
-        assert!(Cli::try_parse_from(["den", "open", "decisions.md"]).is_err());
+    fn unsupported_commands_are_rejected() {
+        for name in ["open", "index", "install-hook"] {
+            let error = Cli::try_parse_from(["den", name]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
+    }
+
+    #[test]
+    fn indexing_thread_limit_is_optional_and_bounded() {
+        let Command::Search(defaults) = Cli::try_parse_from(["den", "search", "query"])
+            .unwrap()
+            .command
+        else {
+            unreachable!()
+        };
+        assert_eq!(defaults.threads, None);
+        for n in ["0", "9", "255"] {
+            assert!(Cli::try_parse_from(["den", "search", "query", "--threads", n]).is_err());
+        }
+        for n in ["1", "8"] {
+            let Command::Search(args) =
+                Cli::try_parse_from(["den", "search", "query", "--threads", n])
+                    .unwrap()
+                    .command
+            else {
+                unreachable!()
+            };
+            assert_eq!(args.threads, Some(n.parse().unwrap()));
+        }
     }
 
     #[test]

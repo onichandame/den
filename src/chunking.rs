@@ -1,6 +1,9 @@
 //! Library-backed chunking with exact offsets into unmodified UTF-8 source.
 
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
 use anyhow::{ensure, Context, Result};
 use ignore::types::{Types, TypesBuilder};
@@ -68,13 +71,25 @@ pub struct Chunk {
 }
 
 pub struct Chunker {
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     max_tokens: usize,
     overlap: usize,
 }
 
 impl Chunker {
     pub fn new(mut tokenizer: Tokenizer, max_tokens: usize, overlap: usize) -> Result<Self> {
+        tokenizer.with_padding(None);
+        tokenizer
+            .with_truncation(None)
+            .map_err(|error| anyhow::anyhow!("disable tokenizer truncation: {error}"))?;
+        Self::from_shared(Arc::new(tokenizer), max_tokens, overlap)
+    }
+
+    pub(crate) fn from_shared(
+        tokenizer: Arc<Tokenizer>,
+        max_tokens: usize,
+        overlap: usize,
+    ) -> Result<Self> {
         ensure!(
             (8..=510).contains(&max_tokens),
             "chunk-tokens must be between 8 and 510"
@@ -83,10 +98,6 @@ impl Chunker {
             overlap < max_tokens.min(256),
             "overlap must be smaller than min(256, chunk-tokens)"
         );
-        tokenizer.with_padding(None);
-        tokenizer
-            .with_truncation(None)
-            .map_err(|error| anyhow::anyhow!("disable tokenizer truncation: {error}"))?;
         Ok(Self {
             tokenizer,
             max_tokens,
@@ -102,7 +113,7 @@ impl Chunker {
 
     pub fn split(&self, path: &str, text: &str) -> Result<Vec<Chunk>> {
         let config = ChunkConfig::new(self.max_tokens.min(256)..=self.max_tokens)
-            .with_sizer(self.tokenizer.clone())
+            .with_sizer(self.tokenizer.as_ref())
             .with_overlap(self.overlap)?;
         let kind = route(path);
         let parts: Vec<(usize, &str)> = if kind == "markdown" {

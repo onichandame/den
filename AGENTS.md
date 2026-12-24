@@ -6,7 +6,8 @@ implementation.
 
 ## Source of truth
 
-- Git-tracked files are authoritative.
+- Files in the current Git worktree are authoritative. Include untracked
+  drafts selected by `den-knowledge` unless Git ignores them.
 - The local search index is rebuildable state and must not be committed.
 - Do not require frontmatter or metadata before indexing an existing document.
 - Do not automatically decide that a document is contradictory, obsolete, or
@@ -22,8 +23,6 @@ Do not add other environment-variable configuration.
 The public command surface is:
 
 ```text
-den install-hook
-den index
 den search <query>
 den daemon start
 den daemon stop
@@ -33,8 +32,8 @@ den model fetch
 den model list
 ```
 
-The placeholder commands must remain parseable and documented while their
-backends are implemented incrementally.
+Search refreshes the worktree index on demand. Do not install a hook,
+stage a document or invoke a separate indexing command to make it searchable.
 
 Model versions mean full Hugging Face repository commit SHAs. See
 [docs/MODEL_STORAGE.md](docs/MODEL_STORAGE.md) for portable project references and persistent downloads.
@@ -43,8 +42,8 @@ The optional Bekko/ONNX prototype is an example executable, not a public
 command. See [docs/BEKKO_EXPERIMENT.md](docs/BEKKO_EXPERIMENT.md) for flags, encoding rules, and measurements.
 Run `cargo test --all-targets --features bekko` when changing this backend.
 
-`den search` and `den index` share a per-repository worker over a Unix
-socket or Windows named pipe. Both launch it on demand. `den daemon start`
+`den search` starts a per-worktree worker on demand over a Unix
+socket or Windows named pipe. `den daemon start`
 starts the worker in the background. Use `den daemon start --foreground`
 for diagnostics or supervision and `den daemon stop` for a graceful shutdown.
 
@@ -57,8 +56,8 @@ feature change must be checked against [docs/decisions.md](docs/decisions.md):
 2. the file can be indexed without metadata;
 3. a query can retrieve the relevant decision text with its path and line
    context;
-4. staged content is used for staged indexing, rather than unstaged worktree
-   content.
+4. an unstaged edit is searchable even when a different blob is staged,
+   and search leaves the Git index untouched.
 
 When the search backend exists, add an executable or documented verification
 case for these checks. A passing Rust compile alone does not prove the den
