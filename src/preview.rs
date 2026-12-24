@@ -1,8 +1,8 @@
 mod markdown;
 
 use aho_corasick::AhoCorasick;
-use console::{truncate_str, Term};
-use den::search::Response;
+use console::{measure_text_width, truncate_str, Term};
+use den::search::{Passage, Response};
 use std::{
     fmt::Write,
     path::{Component, Path},
@@ -195,7 +195,105 @@ fn location(root: Option<&Path>, path: &str, line: usize) -> String {
     format!("{label}{}", Style::Muted.paint(&format!(":{line}"), true))
 }
 
-pub fn render(response: &Response, elapsed: Duration, root: &Path) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Preview,
+    Compact,
+    Full,
+    Debug,
+}
+
+fn label<'a>(path: &'a str, title: Option<&'a str>) -> &'a str {
+    title
+        .or_else(|| Path::new(path).file_name()?.to_str())
+        .unwrap_or(path)
+}
+
+fn compact(response: &Response, width: usize, root: Option<&Path>) -> String {
+    let color = root.is_some();
+    let mut rows = Vec::new();
+    let mut title_width = 0;
+    let mut path_width = 0;
+    for file in &response.results {
+        let Some(best) = file
+            .passages
+            .iter()
+            .min_by(|a, b| a.candidate.distance.total_cmp(&b.candidate.distance))
+        else {
+            continue;
+        };
+        let title = clean(label(&file.path, best.document_title.as_deref()));
+        let line = best.candidate.start_line;
+        let size = measure_text_width(&clean(&file.path)) + 1 + line.to_string().len();
+        title_width = title_width.max(measure_text_width(&title));
+        path_width = path_width.max(size);
+        rows.push((title, &file.path, line, size));
+    }
+    if rows.is_empty() {
+        return "No semantic matches.\n".into();
+    }
+    let rank_width = rows.len().to_string().len().max(2);
+    let available = width.saturating_sub(rank_width + 5);
+    // Align ordinary rows without forcing one very long path to shrink every title.
+    let column = title_width.min(available.saturating_sub(path_width).max(available / 3));
+    let mut output = String::new();
+    for (index, (title, path, line, size)) in rows.into_iter().enumerate() {
+        let room = column.min(available.saturating_sub(size).max(1));
+        let title = truncate_str(&title, room, "…");
+        let padding = room.saturating_sub(measure_text_width(&title));
+        writeln!(
+            output,
+            " {}  {}{:padding$}  {}",
+            Style::Muted.paint(&format!("{:0rank_width$}", index + 1), color),
+            Style::Bold.paint(&title, color),
+            "",
+            location(root, path, line)
+        )
+        .unwrap();
+    }
+    output
+}
+
+// Retain Markdown and indentation, including blank lines, for complete passages.
+// Only JSON carries the exact original control characters.
+fn complete_body(output: &mut String, text: &str, matcher: Option<&AhoCorasick>) {
+    let text = text.replace("\r\n", "\n").replace(
+        |ch: char| ch.is_control() && !matches!(ch, '\n' | '\t'),
+        " ",
+    );
+    if let Some(matcher) = matcher {
+        let mut line = Line {
+            styles: vec![Style::Plain; text.len()],
+            text,
+        };
+        line.highlight(matcher);
+        output.push_str(&line.paint(0, &line.text, true));
+    } else {
+        output.push_str(&text);
+    }
+    if !output.ends_with('\n') {
+        output.push('\n');
+    }
+}
+
+fn debug_passage(output: &mut String, passage: &Passage, index: usize, color: bool) {
+    let hit = &passage.candidate;
+    let details = format!(
+        "passage={} distance={} bytes={}..{} source={}:{}..{}:{}\n{INDENT}chunk_hash={}",
+        index + 1,
+        hit.distance,
+        hit.start_byte,
+        hit.end_byte,
+        hit.start_line,
+        hit.start_column,
+        hit.end_line,
+        hit.end_column,
+        clean(&hit.chunk_hash)
+    );
+    writeln!(output, "{INDENT}{}", Style::Muted.paint(&details, color)).unwrap();
+}
+
+pub fn render(response: &Response, elapsed: Duration, root: &Path, mode: Mode) -> String {
     let term = Term::stdout();
     let width = term.size_checked().map_or(80, |(_, w)| usize::from(w));
     render_with(
@@ -204,6 +302,7 @@ pub fn render(response: &Response, elapsed: Duration, root: &Path) -> String {
         width,
         term.is_term(),
         term.features().colors_supported().then_some(root),
+        mode,
     )
 }
 
@@ -213,7 +312,12 @@ fn render_with(
     width: usize,
     tty: bool,
     root: Option<&Path>,
+    mode: Mode,
 ) -> String {
+    if mode == Mode::Compact {
+        return compact(response, width, root);
+    }
+    let preview = mode == Mode::Preview;
     let width = width.clamp(16, 120);
     let body_width = width - INDENT.len();
     let mut output = String::new();
@@ -230,27 +334,48 @@ fn render_with(
         let mut passages: Vec<_> = result.passages.iter().collect();
         passages.sort_by(|a, b| a.candidate.distance.total_cmp(&b.candidate.distance));
         let title = passages.first().and_then(|p| p.document_title.as_deref());
-        let label = title
-            .or_else(|| Path::new(&result.path).file_name()?.to_str())
-            .unwrap_or(&result.path);
+        let label = clean(label(&result.path, title));
+        let label = if preview {
+            truncate_str(&label, body_width, "…")
+        } else {
+            label.into()
+        };
         writeln!(
             output,
             "\n {}  {}",
             Style::Muted.paint(&format!("{:02}", index + 1), color),
-            Style::Bold.paint(&truncate_str(&clean(label), body_width, "…"), color)
+            Style::Bold.paint(&label, color)
         )
         .unwrap();
+        if mode == Mode::Debug {
+            if let Some(first) = passages.first() {
+                let details = format!(
+                    "file distance={} passages={}\n{INDENT}file_hash={}",
+                    result.distance,
+                    passages.len(),
+                    clean(&first.candidate.file_hash)
+                );
+                writeln!(output, "{INDENT}{}", Style::Muted.paint(&details, color)).unwrap();
+            }
+        }
         for (i, passage) in passages.into_iter().enumerate() {
             if i > 0 {
                 output.push('\n');
             }
-            writeln!(
-                output,
-                "{INDENT}{}",
-                location(root, &result.path, passage.candidate.start_line)
-            )
-            .unwrap();
-            if let Some(path) = passage.section_paths.first() {
+            let hit = &passage.candidate;
+            let mut at = location(root, &result.path, hit.start_line);
+            if !preview {
+                // The end position in the index is exclusive.
+                let last = hit
+                    .end_line
+                    .saturating_sub(usize::from(hit.end_column == 1))
+                    .max(hit.start_line);
+                if last > hit.start_line {
+                    at.push_str(&Style::Muted.paint(&format!("-{last}"), color));
+                }
+            }
+            writeln!(output, "{INDENT}{at}").unwrap();
+            for path in &passage.section_paths {
                 let parts = if path.first().map(String::as_str) == title {
                     path.get(1..).unwrap_or_default()
                 } else {
@@ -258,9 +383,24 @@ fn render_with(
                 };
                 if !parts.is_empty() {
                     let label = clean(&parts.join(" › "));
-                    let nav = format!("└─ {}", truncate_str(&label, body_width - 3, "…"));
+                    let label = if preview {
+                        truncate_str(&label, body_width - 3, "…")
+                    } else {
+                        label.into()
+                    };
+                    let nav = format!("└─ {label}");
                     writeln!(output, "{INDENT}{}", Style::Muted.paint(&nav, color)).unwrap();
                 }
+                if preview {
+                    break;
+                }
+            }
+            if !preview {
+                if mode == Mode::Debug {
+                    debug_passage(&mut output, passage, i, color);
+                }
+                complete_body(&mut output, &passage.text, matcher.as_ref());
+                continue;
             }
             body(
                 &mut output,
@@ -289,9 +429,19 @@ mod tests {
         search::{FileResult, Passage},
     };
 
+    fn preview_with(
+        response: &Response,
+        elapsed: Duration,
+        width: usize,
+        tty: bool,
+        root: Option<&Path>,
+    ) -> String {
+        super::render_with(response, elapsed, width, tty, root, Mode::Preview)
+    }
+
     // A redirected stdout keeps the original plain text preview contract.
     fn render(response: &Response, width: usize, elapsed: Duration) -> String {
-        render_with(response, elapsed, width, false, None)
+        preview_with(response, elapsed, width, false, None)
     }
 
     fn passage(distance: f64, line: usize, text: &str) -> Passage {
@@ -325,6 +475,75 @@ mod tests {
                 distance: 0.1,
                 passages,
             }],
+        }
+    }
+
+    #[test]
+    fn compact_keeps_one_aligned_location_per_file() {
+        let mut r = response(vec![passage(0.6, 2, "first"), passage(0.1, 17, "best")]);
+        let mut other = passage(0.3, 1, "other");
+        other.document_title = None;
+        r.results.push(FileResult {
+            path: "b.txt".into(),
+            distance: 0.3,
+            passages: vec![other],
+        });
+        let output = compact(&r, 80, None);
+        assert_eq!(
+            output,
+            " 01  行情与数据  docs/a.md:17\n 02  b.txt       b.txt:1\n"
+        );
+        let narrow = compact(&r, 16, None);
+        assert!(narrow.contains("docs/a.md:17"));
+        assert!(narrow.contains('…'));
+        assert_eq!(narrow.lines().count(), 2);
+        r.results.clear();
+        assert_eq!(compact(&r, 80, None), "No semantic matches.\n");
+    }
+
+    #[test]
+    fn full_and_debug_keep_source_order_within_each_ranked_passage() {
+        let text = "## 排查\n\n1. **确认** [链接](../guide.md)\n\t命令\n  缩进\n最后一行\n";
+        let mut best = passage(0.1, 12, text);
+        best.candidate.end_line = 18;
+        best.candidate.file_hash = "a".repeat(64);
+        best.candidate.chunk_hash = "b".repeat(64);
+        best.section_paths
+            .push(vec!["行情与数据".into(), "恢复".into()]);
+        let r = response(vec![passage(0.8, 1, "earlier"), best]);
+        let json = serde_json::to_value(&r).unwrap();
+        for mode in [Mode::Full, Mode::Debug] {
+            let output = render_with(&r, Duration::ZERO, 32, false, None, mode);
+            assert!(output.contains("docs/a.md:12-17"));
+            assert!(output.contains("└─ 超时排查"));
+            assert!(output.contains("└─ 恢复"));
+            assert!(output.find(text).unwrap() < output.find("earlier").unwrap());
+            assert!(!output.contains('\x1b'));
+            for key in [
+                "file distance=0.1 passages=2",
+                "passage=1 distance=0.1",
+                "source=12:1..18:1",
+                &format!("bytes=0..{}", text.len()),
+                &format!("file_hash={}", "a".repeat(64)),
+                &format!("chunk_hash={}", "b".repeat(64)),
+            ] {
+                assert_eq!(output.contains(key), mode == Mode::Debug);
+            }
+        }
+        assert_eq!(json, serde_json::to_value(&r).unwrap());
+    }
+
+    #[test]
+    fn complete_text_sanitizes_controls_and_only_colors_terminal_output() {
+        let r = response(vec![passage(0.1, 2, "超时排查\x1b[31m\x07\nstart\r\nend")]);
+        for mode in [Mode::Full, Mode::Debug] {
+            let plain = render_with(&r, Duration::ZERO, 80, true, None, mode);
+            assert!(!plain.contains(['\x1b', '\x07', '\r']));
+            assert!(plain.contains("start\nend"));
+            let tty = render_with(&r, Duration::ZERO, 80, true, Some(Path::new("/repo")), mode);
+            assert!(tty.contains("\x1b[33m排查\x1b[0m"));
+            assert!(!tty.contains("\x1b[31m"));
+            assert!(!tty.contains('\x07'));
         }
     }
 
@@ -391,7 +610,7 @@ mod tests {
             "- [指南](https://example.invalid/foo) **认证** `FileIO`\n> BASIN 连接成功但读取超时，需排查。",
         )]);
         result.query = "Basin 能连上但读文件超时怎么排查".into();
-        let output = render_with(
+        let output = preview_with(
             &result,
             Duration::ZERO,
             80,
@@ -413,7 +632,7 @@ mod tests {
             assert!(output.contains(part), "missing {part:?} in {output:?}");
         }
         assert!(!output.contains("https://"));
-        let plain = render_with(&result, Duration::ZERO, 80, true, None);
+        let plain = preview_with(&result, Duration::ZERO, 80, true, None);
         assert!(!plain.contains('\x1b'));
         assert!(plain.contains("• 指南 认证 FileIO\n     ▏ BASIN"));
         let pipe = render(&result, 80, Duration::ZERO);
@@ -435,14 +654,14 @@ mod tests {
     fn terminal_formats_headings_code_and_numbered_items_with_a_plain_fallback() {
         let text = "### Steps\n\n1. First\n2. Next\n\n```rs\n  run();\n```";
         let mut result = response(vec![passage(0.1, 1, text)]);
-        let formatted = render_with(&result, Duration::ZERO, 80, true, None);
+        let formatted = preview_with(&result, Duration::ZERO, 80, true, None);
         assert!(formatted.contains("Steps\n     1. First\n     2. Next\n     │   run();"));
         result.results[0].path = "lib.rs".into();
-        let literal = render_with(&result, Duration::ZERO, 80, true, None);
+        let literal = preview_with(&result, Duration::ZERO, 80, true, None);
         assert!(literal.contains("### Steps"));
         result.results[0].path = "empty.md".into();
         result.results[0].passages[0].text = "---".into();
-        assert!(render_with(&result, Duration::ZERO, 80, true, None).contains("---"));
+        assert!(preview_with(&result, Duration::ZERO, 80, true, None).contains("---"));
     }
 
     #[test]
@@ -453,7 +672,7 @@ mod tests {
         );
         for width in [46, 80, 120, 160] {
             let result = response(vec![passage(0.1, 7, &source)]);
-            let output = render_with(&result, Duration::ZERO, width, true, None);
+            let output = preview_with(&result, Duration::ZERO, width, true, None);
             let rows = output
                 .lines()
                 .filter(|r| r.contains(" │ "))

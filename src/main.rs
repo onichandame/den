@@ -172,20 +172,36 @@ struct SearchArgs {
     #[arg(value_name = "QUERY", required = true)]
     query: String,
 
-    /// Maximum number of ranked files to return (1..4096, JSON defaults to 10).
-    #[arg(short = 'n', long, default_value_t = 5, default_value_if("json", "true", "10"), value_name = "COUNT", value_parser = parse_file_limit)]
+    /// Maximum ranked files (1..4096). Defaults to 5, or 10 for compact, debug and JSON.
+    #[arg(short = 'n', long, value_name = "COUNT", value_parser = parse_file_limit,
+          default_value_t = 5, default_value_ifs([("compact", "true", "10"),
+          ("debug", "true", "10"), ("json", "true", "10")]), hide_default_value = true)]
     limit: usize,
 
-    /// Maximum passages per file (JSON defaults to 3).
-    #[arg(long, default_value_t = 1, default_value_if("json", "true", "3"), value_parser = parse_file_limit)]
+    /// Maximum passages per file (1..4096). Defaults to 1, or 3 for full, debug and JSON.
+    #[arg(long, value_name = "COUNT", value_parser = parse_file_limit,
+          default_value_t = 1, default_value_ifs([("full", "true", "3"),
+          ("debug", "true", "3"), ("json", "true", "3")]), hide_default_value = true)]
     max_passages: usize,
 
     /// Restrict the search to a repository-relative path prefix.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
 
+    /// List one title and the best matching path:line per file.
+    #[arg(long, group = "output")]
+    compact: bool,
+
+    /// Show complete merged passages, strongest match first.
+    #[arg(long, group = "output")]
+    full: bool,
+
+    /// Show complete passages with distances, hashes and source coordinates.
+    #[arg(long, group = "output")]
+    debug: bool,
+
     /// Print complete passages in source order as JSON.
-    #[arg(long)]
+    #[arg(long, group = "output")]
     json: bool,
 
     /// Repository root. Defaults to discovery from the current directory.
@@ -393,8 +409,8 @@ async fn search(args: SearchArgs) -> Result<()> {
     let started = Instant::now();
     let root = repository(args.repo.as_deref())?;
     let socket = socket_path(&root);
-    if try_daemon_search(&root, &args, started).await.is_ok() {
-        return Ok(());
+    if let Ok(response) = try_daemon_search(&root, &args).await {
+        return print_response(&response, &args, started.elapsed(), &root);
     }
     let current = std::env::current_exe()?;
     let mut command = ProcessCommand::new(current);
@@ -413,8 +429,8 @@ async fn search(args: SearchArgs) -> Result<()> {
     let _child = command.spawn().context("start den daemon")?;
     // Model/session loading can take several seconds on the first request.
     for _ in 0..600 {
-        if try_daemon_search(&root, &args, started).await.is_ok() {
-            return Ok(());
+        if let Ok(response) = try_daemon_search(&root, &args).await {
+            return print_response(&response, &args, started.elapsed(), &root);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -425,7 +441,7 @@ async fn search(args: SearchArgs) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn try_daemon_search(root: &Path, args: &SearchArgs, started: Instant) -> Result<()> {
+async fn try_daemon_search(root: &Path, args: &SearchArgs) -> Result<SearchResponse> {
     let mut stream = LocalSocketStream::connect(socket_name(&socket_path(root))?).await?;
     let request = DaemonRequest {
         method: "search",
@@ -433,7 +449,9 @@ async fn try_daemon_search(root: &Path, args: &SearchArgs, started: Instant) -> 
         limit: args.limit,
         max_passages: args.max_passages,
         path: args.path.clone(),
-        json: args.json,
+        // The worker uses this existing field to request complete merged ranges.
+        // Formatting (including JSON serialization) stays in the client.
+        json: args.json || args.full || args.debug,
         staged: false,
         all: false,
         threads: args.threads,
@@ -446,9 +464,7 @@ async fn try_daemon_search(root: &Path, args: &SearchArgs, started: Instant) -> 
     stream.write_all(b"\n").await?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await?;
-    let response: SearchResponse = serde_json::from_str(&line)?;
-    print_response(&response, args.json, started.elapsed(), root);
-    Ok(())
+    Ok(serde_json::from_str(&line)?)
 }
 
 #[cfg(unix)]
@@ -467,7 +483,7 @@ async fn try_daemon_index(
 }
 
 #[cfg(not(unix))]
-async fn try_daemon_search(_: &Path, _: &SearchArgs, _: Instant) -> Result<()> {
+async fn try_daemon_search(_: &Path, _: &SearchArgs) -> Result<SearchResponse> {
     anyhow::bail!("daemon currently requires Unix domain sockets")
 }
 
@@ -710,12 +726,43 @@ fn socket_name(path: &Path) -> Result<interprocess::local_socket::Name<'static>>
         .context("create local socket name")
 }
 
-fn print_response(response: &SearchResponse, json: bool, elapsed: Duration, root: &Path) {
-    if json {
-        println!("{}", serde_json::to_string_pretty(response).unwrap());
-        return;
+fn print_response(
+    response: &SearchResponse,
+    args: &SearchArgs,
+    elapsed: Duration,
+    root: &Path,
+) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let output = if args.json {
+        let mut json = serde_json::to_string_pretty(response)?;
+        json.push('\n');
+        json
+    } else {
+        let mode = if args.compact {
+            preview::Mode::Compact
+        } else if args.full {
+            preview::Mode::Full
+        } else if args.debug {
+            preview::Mode::Debug
+        } else {
+            preview::Mode::Preview
+        };
+        preview::render(response, elapsed, root, mode)
+    };
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout
+        .write_all(output.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        if error.kind() == ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(error.into());
     }
-    print!("{}", preview::render(response, elapsed, root));
+    if args.json {
+        return Ok(());
+    }
     if response.candidate_limit_reached {
         eprintln!("warning: candidate limit reached before enough matching files were found");
     }
@@ -725,6 +772,7 @@ fn print_response(response: &SearchResponse, json: bool, elapsed: Duration, root
             response.stale_paths.len()
         );
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "bekko"))]
@@ -814,11 +862,20 @@ mod tests {
     }
 
     #[test]
-    fn text_and_json_defaults_yield_to_explicit_limits() {
+    fn output_defaults_yield_to_explicit_limits() {
         for (extra, expected) in [
             (vec![], (5, 1)),
+            (vec!["--compact"], (10, 1)),
+            (vec!["--full"], (5, 3)),
+            (vec!["--debug"], (10, 3)),
             (vec!["--json"], (10, 3)),
             (vec!["-n", "7", "--max-passages", "4"], (7, 4)),
+            (vec!["-n", "7", "--compact", "--max-passages", "4"], (7, 4)),
+            (
+                vec!["--full", "--max-passages", "1", "--limit", "1"],
+                (1, 1),
+            ),
+            (vec!["-n", "3", "--max-passages", "2", "--debug"], (3, 2)),
             (vec!["--max-passages", "2", "--json", "-n", "9"], (9, 2)),
         ] {
             let args = ["den", "search", "query"].into_iter().chain(extra);
@@ -826,6 +883,17 @@ mod tests {
                 unreachable!()
             };
             assert_eq!((args.limit, args.max_passages), expected);
+        }
+    }
+
+    #[test]
+    fn search_output_flags_are_mutually_exclusive() {
+        let flags = ["--compact", "--full", "--debug", "--json"];
+        for (i, flag) in flags.iter().enumerate() {
+            for other in &flags[i + 1..] {
+                let err = Cli::try_parse_from(["den", "search", "q", flag, other]).unwrap_err();
+                assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            }
         }
     }
 

@@ -142,3 +142,19 @@ link labels and sanitize control characters from both queries and documents.
 Use terminal color support, including the standard `NO_COLOR` convention,
 to control styling and hyperlinks. Piped output keeps the plain D-013 text
 layout with Markdown syntax. This change needs no index or daemon migration.
+
+## D-015: Search reading modes
+
+The default preview and JSON contracts from D-013 remain unchanged.
+Choose at most one of `--compact`, `--full`, `--debug` and `--json`. Explicit
+file and passage limits take precedence. Compact requests ten files and one
+preview per file by default. Show only the best preview location with each
+rank and title.
+
+Full and debug request the same complete merged ranges as JSON. Full defaults
+to five files and debug to ten, both with up to three passages per file.
+Show the strongest passage first in these text modes. Preserve Markdown
+source, whitespace and all covered section paths without the preview's line
+cap. Debug also reports file and passage distances, hashes and exact half-open
+byte and line/column ranges. The client handles presentation. These flags
+require no changes to retrieval, the index or the daemon protocol.

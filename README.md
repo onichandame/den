@@ -74,14 +74,34 @@ more previews per file, strongest match first.
 ```sh
 den search "what happens during commit"
 den search "what happens during commit" -n 8 --max-passages 2
+den search "what happens during commit" --compact
+den search "what happens during commit" --full -n 1
+den search "what happens during commit" --debug
 den search "what happens during commit" --json
 ```
 
-For scripts, `--json` keeps the previous defaults of ten files and three
-passages per file. It returns complete, overlapping or touching hits merged
-in source order with distances, hashes and exact source locations. Explicit
-limits apply to both formats. Files with changed hashes are filtered out.
-Run `den index` to refresh them.
+Choose at most one output flag. Explicit limits override the defaults.
+
+| Output | Files | Passages per file | Contents |
+| --- | ---: | ---: | --- |
+| Default | 5 | 1 | Four-line previews, strongest match first |
+| `--compact` | 10 | 1 | One numbered title and best preview `path:line` per file |
+| `--full` | 5 | 3 | Complete passages with line ranges and section paths |
+| `--debug` | 10 | 3 | Full output plus distances, hashes and source coordinates |
+| `--json` | 10 | 3 | Complete passages in source order with exact text and metadata |
+
+Compact output always shows one location per file, even when requesting
+more passages. Full and debug output show the complete merged passages
+in relevance order. They preserve Markdown syntax, indentation and blank
+lines. CRLF line endings become LF, and terminal control characters are
+sanitized. Files with changed hashes are filtered out. Run `den index`
+to refresh them.
+
+Overlapping or touching matches merge into one passage. Its distance is the
+best matching chunk's distance (lower is better). Its `chunk_hash` covers
+the entire merged source range. The displayed line range is inclusive.
+Debug byte offsets start at zero. Source lines and character columns start
+at one. Both `start..end` ranges exclude the end position.
 
 Markdown titles and section paths come from existing ATX and Setext headings.
 No frontmatter is required. The preview uses the best chunk in each merged
