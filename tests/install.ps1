@@ -1,0 +1,73 @@
+# Exercise the packaged executable without depending on a published release.
+param(
+    [Parameter(Mandatory)][string]$ArchivePath,
+    [Parameter(Mandatory)][string]$Version
+)
+
+$ErrorActionPreference = 'Stop'
+$installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
+$package = Get-Item -LiteralPath $ArchivePath
+if ($package.Name -cnotin @("den-$Version-windows-x86_64.zip", "den-$Version-windows-aarch64.zip")) {
+    throw "Unexpected release filename: $($package.Name)"
+}
+
+# Replace only the HTTP calls. The installer must select the native asset.
+$requests = @{ latest = 0; downloads = 0; tag = $Version; built = $Version }
+function Invoke-RestMethod {
+    param([string]$Uri, [switch]$UseBasicParsing)
+    if ($Uri -cne 'https://api.github.com/repos/onichandame/den/releases/latest') {
+        throw "Unexpected release URL: $Uri"
+    }
+    $requests.latest++
+    return @{ tag_name = $requests.tag }
+}
+
+function Invoke-WebRequest {
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+    $filename = $package.Name.Replace($requests.built, $requests.tag)
+    $expected = "https://github.com/onichandame/den/releases/download/$($requests.tag)/$filename"
+    if ($Uri -cne $expected) { throw "Expected $expected, got $Uri" }
+    $requests.downloads++
+    Copy-Item -LiteralPath $package.FullName -Destination $OutFile
+}
+
+$bin = Join-Path ([IO.Path]::GetTempPath()) "den install $([guid]::NewGuid())"
+$exe = Join-Path $bin 'den.exe'
+try {
+    & $installer -InstallDir $bin
+    if ($requests.latest -ne 1 -or $requests.downloads -ne 1) { throw 'Expected latest release' }
+    $actual = & $exe --version
+    if ($LASTEXITCODE -ne 0 -or $actual -cne "den $($Version.Substring(1))") {
+        throw "Unexpected installed version: $actual"
+    }
+
+    $hash = (Get-FileHash -LiteralPath $exe).Hash
+    Set-Content -LiteralPath $exe -Value 'old binary'
+    & $installer -InstallDir $bin -Version $Version
+    & $installer -InstallDir $bin -Version $Version
+    if ($requests.latest -ne 1 -or (Get-FileHash -LiteralPath $exe).Hash -ne $hash) {
+        throw 'Pinned upgrade or reinstall failed'
+    }
+
+    # The wrong release must not replace a different installation.
+    Set-Content -LiteralPath $exe -Value 'keep this file'
+    $beforeHash = (Get-FileHash -LiteralPath $exe).Hash
+    $requests.tag = 'v999.999.999'
+    $before = $requests.downloads
+    $rejected = $false
+    try { & $installer -InstallDir $bin -Version $requests.tag }
+    catch {
+        if ($_.Exception.Message -notlike '*expected version*') { throw }
+        $rejected = $true
+    }
+    if (!$rejected -or $requests.downloads -ne ($before + 1)) {
+        throw 'Expected installer to reject a mismatched binary'
+    }
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne $beforeHash -or
+        @(Get-ChildItem -LiteralPath $bin -Force).Count -ne 1) {
+        throw 'Failed upgrade changed the installation or left temporary files'
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $bin) { Remove-Item -LiteralPath $bin -Recurse -Force }
+}

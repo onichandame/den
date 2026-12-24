@@ -14,6 +14,8 @@ I believe that documents are written to be found and read. Hence the problem is 
 
 ## Install
 
+### Linux and macOS
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | sh
 ```
@@ -21,6 +23,30 @@ curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | s
 The installer puts the release binary in `$HOME/.local/bin`.
 Add that directory to `PATH` when the installer reports it is missing.
 Run the install command again to upgrade den.
+
+### Windows
+
+Install [Git for Windows](https://gitforwindows.org/) and open Windows
+PowerShell 5.1 or PowerShell 7. Download [install.ps1](install.ps1) and
+run it from the directory where you saved it.
+
+```powershell
+.\install.ps1
+$env:Path = "$HOME\.local\bin;$env:Path"
+den --version
+```
+
+The script selects the x64 or ARM64 ZIP for your machine and installs
+`den.exe` in `$HOME\.local\bin`. The PATH change above lasts for this
+session. Add that directory to your user PATH for new terminals.
+Use `-InstallDir` to choose another directory and `-Version vX.Y.Z` to pin a
+[release](https://github.com/onichandame/den/releases) that includes Windows
+assets. If local policy blocks scripts, extract `den.exe` from the matching
+release ZIP into the same directory.
+
+Before upgrading on Windows, run `den daemon stop` in each repository
+with an active worker so Windows can replace the executable. Then rerun
+the installer.
 
 ## Quick start
 
@@ -170,19 +196,16 @@ Model and runtime files persist in the platform user data directory
 this location. The built-in Bekko revision is
 `c721113d59a1d91b447450324f51c4b3332c924a`.
 
-Supported release platforms are Linux and macOS, x86_64 and ARM64. Linux
-binaries require glibc. Build from source with `cargo build --release --locked`.
-Releases are generated automatically when a `vX.Y.Z` tag is pushed.
+The [release workflow](.github/workflows/release.yml) builds x86_64 and ARM64
+packages for Linux, macOS and Windows when a `vX.Y.Z` tag matches the version
+in `Cargo.toml`. Linux binaries require glibc. Build from source with
+`cargo build --release --locked`.
 
-Experimental Windows x86_64 and ARM64 builds run in a separate
-[Windows workflow](.github/workflows/windows.yml). Each CI artifact contains a
-ZIP with `den.exe`. With Git for Windows installed, run `den index` and
-`den search` from a repository as described above. The worker starts on
-demand and uses a local named pipe. Run `den daemon start --foreground` for
-diagnostics or `den daemon stop` before replacing the executable.
+### Windows Git integration
 
-From PowerShell, with the extracted directory on `PATH`, run these commands
-in the clone after adding the tracked documents and `.gitattributes` to Git.
+The worker starts on demand and uses a local named pipe. From PowerShell,
+run these commands in the clone after adding the tracked documents and
+`.gitattributes` to Git.
 
 ```powershell
 den install-hook

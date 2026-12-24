@@ -5,6 +5,7 @@ on:
     branches: ["windows/**"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -36,17 +37,28 @@ jobs:
       - name: Test the worker, Git pre-commit hook and CRLF checkout with the pinned model
         timeout-minutes: 15
         run: cargo test --locked --release --target ${{ matrix.target }} --test search_cli -- --ignored --test-threads=1 --nocapture
-      - name: Check the CLI and package den.exe
+      - name: Check the CLI, package den.exe and test installation with PowerShell 7
+        id: package
         shell: pwsh
         run: |
+          $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = "v$($manifest.packages[0].version)"
           $exe = 'target/${{ matrix.target }}/release/den.exe'
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $exe model list --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Compress-Archive -LiteralPath $exe -DestinationPath 'den-${{ matrix.asset }}.zip'
+          $archive = Join-Path $PWD "den-$version-${{ matrix.asset }}.zip"
+          Compress-Archive -LiteralPath $exe -DestinationPath $archive
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          .\tests\install.ps1 -ArchivePath $archive -Version $version
+      - name: Test installation with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\install.ps1 -ArchivePath '${{ steps.package.outputs.archive }}' -Version '${{ steps.package.outputs.version }}'
       - uses: actions/upload-artifact@v4
         with:
           name: den-${{ matrix.asset }}
-          path: den-${{ matrix.asset }}.zip
+          path: ${{ steps.package.outputs.archive }}
           if-no-files-found: error
