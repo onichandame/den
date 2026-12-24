@@ -270,7 +270,7 @@ mod tests {
         let source = include_str!("../docs/decisions.md");
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let start = source.find("Den may return search results").unwrap();
-        let end = source[start..].find("\n\n##").unwrap() + start;
+        let end = source.find("## D-006").unwrap();
         let mut candidate = hit("docs/decisions.md", source, start, end, 0.1);
         candidate.start_line = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
         candidate.end_line =

@@ -1,24 +1,27 @@
+#[cfg(any(unix, test))]
 mod preview;
 
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use den::search::Response as SearchResponse;
-use den::{
-    database,
-    models::{select_reference, ModelStore},
-    source::repository,
-};
+use den::models::{select_reference, ModelStore};
+#[cfg(unix)]
+use den::{database, search::Response as SearchResponse, source::repository};
 #[cfg(unix)]
 use interprocess::local_socket::{
     tokio::{prelude::*, Stream as LocalSocketStream},
     GenericFilePath, ListenerOptions, ToFsName,
 };
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::{
-    path::{Path, PathBuf},
-    process::{Command as ProcessCommand, ExitCode, Stdio},
+    path::Path,
+    process::{Command as ProcessCommand, Stdio},
     time::{Duration, Instant},
 };
+use std::{path::PathBuf, process::ExitCode};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -278,7 +281,9 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
+        #[cfg(unix)]
         Command::InstallHook(args) => install_hook(args)?,
+        #[cfg(unix)]
         Command::Index(args) => {
             let json = args.json;
             let summary = index_via_daemon(args).await?;
@@ -293,13 +298,21 @@ async fn run(cli: Cli) -> Result<()> {
                     summary.added, summary.updated, summary.deleted, summary.unchanged, summary.embedded, summary.reused, summary.text_files);
             }
         }
+        #[cfg(unix)]
         Command::Search(args) => search(args).await?,
+        #[cfg(unix)]
         Command::Daemon { command } => daemon(command).await?,
+        #[cfg(unix)]
         Command::Status(args) => daemon_status(args.repo.map(PathBuf::from)).await?,
+        #[cfg(not(unix))]
+        _ => anyhow::bail!(
+            "this build supports only model commands. Indexing, search, hooks and daemon commands require a Unix daemon"
+        ),
     }
     Ok(())
 }
 
+#[cfg(unix)]
 fn install_hook(args: InstallHookArgs) -> Result<()> {
     let root = repository(args.repo.as_deref().map(Path::new))?;
     let hook = root.join(".git/hooks/pre-commit");
@@ -327,7 +340,6 @@ fn install_hook(args: InstallHookArgs) -> Result<()> {
     }
     std::fs::create_dir_all(hook.parent().context("missing hook parent")?)?;
     std::fs::write(&hook, script)?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mut permissions = std::fs::metadata(&hook)?.permissions();
@@ -348,12 +360,7 @@ async fn daemon_status(repo: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-async fn daemon_status(_: Option<PathBuf>) -> Result<()> {
-    anyhow::bail!("daemon currently requires Unix domain sockets")
-}
-
-#[cfg(feature = "bekko")]
+#[cfg(all(unix, feature = "bekko"))]
 async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
     let root = repository(args.repo.as_deref().map(Path::new))?;
     let request = DaemonRequest {
@@ -399,12 +406,12 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
     )
 }
 
-#[cfg(not(feature = "bekko"))]
+#[cfg(all(unix, not(feature = "bekko")))]
 async fn index_via_daemon(_: IndexArgs) -> Result<den::index::Summary> {
     anyhow::bail!("index encoding requires building den with the bekko feature")
 }
 
-#[cfg(feature = "bekko")]
+#[cfg(all(unix, feature = "bekko"))]
 async fn search(args: SearchArgs) -> Result<()> {
     let started = Instant::now();
     let root = repository(args.repo.as_deref())?;
@@ -482,11 +489,6 @@ async fn try_daemon_index(
     Ok(serde_json::from_str::<IndexResponse>(&line)?.summary)
 }
 
-#[cfg(not(unix))]
-async fn try_daemon_search(_: &Path, _: &SearchArgs) -> Result<SearchResponse> {
-    anyhow::bail!("daemon currently requires Unix domain sockets")
-}
-
 #[cfg(unix)]
 async fn daemon(command: DaemonCommand) -> Result<()> {
     match command {
@@ -517,11 +519,6 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
         }
         DaemonCommand::Status { repo } => daemon_status(repo).await,
     }
-}
-
-#[cfg(not(unix))]
-async fn daemon(_: DaemonCommand) -> Result<()> {
-    anyhow::bail!("daemon currently requires Unix domain sockets")
 }
 
 #[cfg(unix)]
@@ -691,6 +688,7 @@ async fn handle_daemon(
     Ok(())
 }
 
+#[cfg(unix)]
 struct DaemonState {
     model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
     root: PathBuf,
@@ -699,10 +697,12 @@ struct DaemonState {
     tokenizer: PathBuf,
 }
 
+#[cfg(unix)]
 struct DaemonEncoder {
     model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
 }
 
+#[cfg(unix)]
 impl den::index::Encoder for DaemonEncoder {
     fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
         self.model
@@ -713,6 +713,7 @@ impl den::index::Encoder for DaemonEncoder {
     }
 }
 
+#[cfg(unix)]
 fn socket_path(root: &Path) -> PathBuf {
     root.join(".den/daemon.sock")
 }
@@ -726,6 +727,7 @@ fn socket_name(path: &Path) -> Result<interprocess::local_socket::Name<'static>>
         .context("create local socket name")
 }
 
+#[cfg(unix)]
 fn print_response(
     response: &SearchResponse,
     args: &SearchArgs,
@@ -775,11 +777,12 @@ fn print_response(
     Ok(())
 }
 
-#[cfg(not(feature = "bekko"))]
+#[cfg(all(unix, not(feature = "bekko")))]
 async fn search(_: SearchArgs) -> Result<()> {
     anyhow::bail!("search requires building den with the bekko feature")
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct DaemonRequest<'a> {
     method: &'a str,
@@ -795,6 +798,7 @@ struct DaemonRequest<'a> {
     overlap: u16,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Deserialize)]
 struct DaemonRequestOwned {
     method: String,
@@ -817,19 +821,24 @@ struct DaemonRequestOwned {
     overlap: u16,
 }
 
+#[cfg(unix)]
 fn default_threads() -> u16 {
     1
 }
+#[cfg(unix)]
 fn default_max_passages() -> usize {
     3
 }
+#[cfg(unix)]
 fn default_chunk_tokens() -> u16 {
     240
 }
+#[cfg(unix)]
 fn default_overlap() -> u16 {
     32
 }
 
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 struct IndexResponse {
     summary: den::index::Summary,

@@ -1,0 +1,49 @@
+name: Windows builds
+
+on:
+  push:
+    branches: ["windows/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    # In-repository windows/** branches already run on push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || !startsWith(github.head_ref, 'windows/')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            asset: windows-x86_64
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            asset: windows-aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - run: cargo test --locked --release --target ${{ matrix.target }} --all-targets
+      - name: Download and load native ONNX Runtime
+        run: cargo test --locked --release --target ${{ matrix.target }} --test windows -- --ignored --exact windows_runtime_loads
+      - name: Check the CLI and package den.exe
+        shell: pwsh
+        run: |
+          $exe = 'target/${{ matrix.target }}/release/den.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe model list --json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -LiteralPath $exe -DestinationPath 'den-${{ matrix.asset }}.zip'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: den-${{ matrix.asset }}
+          path: den-${{ matrix.asset }}.zip
+          if-no-files-found: error

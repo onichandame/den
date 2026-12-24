@@ -132,3 +132,8 @@ this location. The built-in Bekko revision is
 Supported release platforms are Linux and macOS, x86_64 and ARM64. Linux
 binaries require glibc. Build from source with `cargo build --release --locked`.
 Releases are generated automatically when a `vX.Y.Z` tag is pushed.
+
+Experimental Windows x86_64 and ARM64 builds run in a separate
+[Windows workflow](.github/workflows/windows.yml). Each CI artifact contains a
+ZIP with `den.exe`. Only `den model fetch` and `den model list` are available
+on Windows. Indexing, search, hooks and daemon commands still require Unix.

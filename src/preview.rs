@@ -1,7 +1,7 @@
 mod markdown;
 
 use aho_corasick::AhoCorasick;
-use console::{measure_text_width, truncate_str, Term};
+use console::{measure_text_width, truncate_str};
 use den::search::{Passage, Response};
 use std::{
     fmt::Write,
@@ -293,8 +293,9 @@ fn debug_passage(output: &mut String, passage: &Passage, index: usize, color: bo
     writeln!(output, "{INDENT}{}", Style::Muted.paint(&details, color)).unwrap();
 }
 
+#[cfg(unix)]
 pub fn render(response: &Response, elapsed: Duration, root: &Path, mode: Mode) -> String {
-    let term = Term::stdout();
+    let term = console::Term::stdout();
     let width = term.size_checked().map_or(80, |(_, w)| usize::from(w));
     render_with(
         response,
@@ -642,9 +643,20 @@ mod tests {
 
     #[test]
     fn file_links_encode_reserved_bytes_and_reject_external_paths() {
-        let root = Some(Path::new("/repo root"));
+        let root = Some(Path::new(if cfg!(windows) {
+            "C:/repo root"
+        } else {
+            "/repo root"
+        }));
         let path = location(root, "指南/100%?#\x1b.md", 42);
-        assert!(path.contains("file:///repo%20root/%E6%8C%87%E5%8D%97/100%25%3F%23%1B.md"));
+        let prefix = if cfg!(windows) {
+            "file:///C:"
+        } else {
+            "file://"
+        };
+        assert!(path.contains(&format!(
+            "{prefix}/repo%20root/%E6%8C%87%E5%8D%97/100%25%3F%23%1B.md"
+        )));
         assert_eq!(path.matches("\x1b]8;;").count(), 2);
         assert!(!location(root, "../outside.md", 1).contains("\x1b]"));
         assert!(!location(root, "/outside.md", 1).contains("\x1b]"));

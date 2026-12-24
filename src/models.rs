@@ -127,6 +127,21 @@ impl ModelStore {
 
     /// Locate a runtime installed in den's persistent data directory.
     /// Explicit CLI paths remain the override for development and other platforms.
+    #[cfg(windows)]
+    pub fn runtime(&self) -> Result<PathBuf> {
+        // x64 and ARM64 archives use the same DLL name. Only reuse this target's copy.
+        let (asset, _, library) = runtime_asset()?;
+        let path = self
+            .root
+            .join("runtime")
+            .join(asset)
+            .join("lib")
+            .join(library);
+        path.canonicalize()
+            .with_context(|| format!("resolve ONNX Runtime library {}", path.display()))
+    }
+
+    #[cfg(not(windows))]
     pub fn runtime(&self) -> Result<PathBuf> {
         let mut candidates = Vec::new();
         let mut pending = vec![self.root.join("runtime")];
@@ -140,9 +155,7 @@ impl ModelStore {
                     pending.push(path);
                 } else if path.file_name().is_some_and(|name| {
                     let name = name.to_string_lossy();
-                    name.starts_with("libonnxruntime.so")
-                        || name == "onnxruntime.dll"
-                        || name == "libonnxruntime.dylib"
+                    name.starts_with("libonnxruntime.so") || name == "libonnxruntime.dylib"
                 }) {
                     // Package layouts commonly expose unversioned symlinks
                     // beside the real SONAME. Resolve and deduplicate them.
@@ -185,6 +198,7 @@ impl ModelStore {
         let mut file = File::create(&archive)?;
         std::io::copy(&mut response.into_reader(), &mut file)?;
         file.sync_all()?;
+        drop(file);
         let temporary = target.with_extension("partial");
         if temporary.exists() {
             fs::remove_dir_all(&temporary)?;
@@ -407,7 +421,11 @@ fn safe_relative(value: &str) -> bool {
 
 fn runtime_asset() -> Result<(&'static str, &'static str, &'static str)> {
     let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    match target.as_str() {
+    runtime_asset_for(&target)
+}
+
+fn runtime_asset_for(target: &str) -> Result<(&'static str, &'static str, &'static str)> {
+    match target {
         "linux-aarch64" => Ok((
             "onnxruntime-linux-aarch64-1.22.0",
             "tgz",
@@ -429,6 +447,7 @@ fn runtime_asset() -> Result<(&'static str, &'static str, &'static str)> {
             "libonnxruntime.1.22.0.dylib",
         )),
         "windows-x86_64" => Ok(("onnxruntime-win-x64-1.22.0", "zip", "onnxruntime.dll")),
+        "windows-aarch64" => Ok(("onnxruntime-win-arm64-1.22.0", "zip", "onnxruntime.dll")),
         _ => bail!(
             "unsupported platform for automatic ONNX Runtime download: {target}; pass --runtime"
         ),
@@ -487,6 +506,18 @@ pub fn select_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_runtime_archives_match_the_process_architecture() {
+        for (arch, asset_arch) in [("x86_64", "x64"), ("aarch64", "arm64")] {
+            let (asset, extension, library) =
+                runtime_asset_for(&format!("windows-{arch}")).unwrap();
+            assert_eq!(asset, format!("onnxruntime-win-{asset_arch}-{ORT_VERSION}"));
+            assert_eq!(extension, "zip");
+            assert_eq!(library, "onnxruntime.dll");
+        }
+        assert!(runtime_asset_for("windows-x86").is_err());
+    }
 
     #[test]
     fn project_reference_is_portable() {
