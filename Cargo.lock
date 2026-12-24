@@ -543,6 +543,8 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "widestring",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

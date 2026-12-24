@@ -5,26 +5,16 @@ use den::models::ModelStore;
 use std::{fs, process::Command};
 
 #[test]
-fn unsupported_commands_fail_before_touching_the_repository() {
+fn unsupported_hook_fails_before_touching_the_repository() {
     let dir = tempfile::tempdir().unwrap();
-    for args in [
-        &["install-hook"][..],
-        &["index"],
-        &["search", "test"],
-        &["daemon", "start"],
-        &["daemon", "stop"],
-        &["daemon", "status"],
-        &["status"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_den"))
-            .current_dir(dir.path())
-            .args(args)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
-        assert!(stderr.contains("only model commands"), "{args:?}: {stderr}");
-    }
+    let output = Command::new(env!("CARGO_BIN_EXE_den"))
+        .current_dir(dir.path())
+        .arg("install-hook")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("hook"), "{stderr}");
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 

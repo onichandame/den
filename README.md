@@ -143,5 +143,11 @@ Releases are generated automatically when a `vX.Y.Z` tag is pushed.
 
 Experimental Windows x86_64 and ARM64 builds run in a separate
 [Windows workflow](.github/workflows/windows.yml). Each CI artifact contains a
-ZIP with `den.exe`. Only `den model fetch` and `den model list` are available
-on Windows. Indexing, search, hooks and daemon commands still require Unix.
+ZIP with `den.exe`. With Git for Windows installed, run `den index` and
+`den search` from a repository as described above. The worker starts on
+demand and uses a local named pipe. Run `den daemon start --foreground` for
+diagnostics or `den daemon stop` before replacing the executable.
+
+Windows hook installation is still unavailable. Use `den index` to refresh
+the working tree. If Git stores LF but checks out CRLF, a staged index can
+report stale results because the bytes differ.

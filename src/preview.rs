@@ -355,7 +355,6 @@ fn debug_passage(output: &mut String, passage: &Passage, index: usize, color: bo
     writeln!(output, "{INDENT}{}", Style::Muted.paint(&details, color)).unwrap();
 }
 
-#[cfg(unix)]
 pub fn render(response: &Response, elapsed: Duration, root: &Path, mode: Mode) -> String {
     let term = console::Term::stdout();
     let width = term.size_checked().map_or(80, |(_, w)| usize::from(w));

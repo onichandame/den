@@ -27,6 +27,12 @@ pub fn repository(path: Option<&Path>) -> Result<PathBuf> {
 
 pub(crate) fn git(root: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        // A detached worker has no console for child Git processes to inherit.
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
     command
         .current_dir(root)
         .args(args)

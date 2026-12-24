@@ -33,6 +33,9 @@ jobs:
       - run: cargo test --locked --release --target ${{ matrix.target }} --all-targets
       - name: Download and load native ONNX Runtime
         run: cargo test --locked --release --target ${{ matrix.target }} --test windows -- --ignored --exact windows_runtime_loads
+      - name: Exercise the worker with the pinned model and staged Git content
+        timeout-minutes: 15
+        run: cargo test --locked --release --target ${{ matrix.target }} --test search_cli -- --ignored --test-threads=1 --nocapture
       - name: Check the CLI and package den.exe
         shell: pwsh
         run: |

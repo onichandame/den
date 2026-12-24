@@ -54,3 +54,12 @@ required-features = ["bekko"]
 [[example]]
 name = "index_probe"
 required-features = ["bekko"]
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
