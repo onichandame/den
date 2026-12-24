@@ -112,3 +112,33 @@ covered section. Standard Markdown parsing excludes code-block pseudo-headings
 and recognizes Setext headings and inline formatting. Missing titles or heading
 levels require no document changes. Do not infer freshness or copy introductory
 notices into excerpts. No database migration or index rebuild is needed.
+
+## D-013: Text previews and JSON evidence
+
+The text defaults and display order in D-011 change for interactive and piped
+text output. Show up to five files and one preview per file. Explicit limits
+take precedence. Present multiple previews strongest first, with a title,
+source path and first displayed line, section context and up to four body
+lines. Keep distances and storage details in JSON.
+
+For previews, retain the best original chunk inside each merged range.
+A lower-ranked neighbor can otherwise move the beginning of an excerpt away
+from the match. Within that chunk prefer the section with the most query
+word overlap, breaking ties by source order. File ranking remains semantic.
+
+JSON retains D-011's defaults of ten files and three passages, complete merged
+text in source order, distances, hashes and exact locations. Both formats
+validate source hashes before extracting any text. The existing index works
+with either output format.
+
+## D-014: Terminal presentation stays in the search client
+
+The client formats Markdown for an interactive terminal after retrieving
+the D-013 previews. Wrap by display width before applying styles. Literal
+query highlights do not change semantic ranking, source positions or JSON.
+Only local repository paths become terminal hyperlinks. Display Markdown
+link labels and sanitize control characters from both queries and documents.
+
+Use terminal color support, including the standard `NO_COLOR` convention,
+to control styling and hyperlinks. Piped output keeps the plain D-013 text
+layout with Markdown syntax. This change needs no index or daemon migration.

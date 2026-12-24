@@ -507,10 +507,12 @@ checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
 
 [[package]]
 name = "den"
-version = "0.1.2"
+version = "0.1.4"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "clap",
+ "console 0.16.6",
  "dirs",
  "flate2",
  "hf-hub",
@@ -528,6 +530,7 @@ dependencies = [
  "tar",
  "tempfile",
  "text-splitter",
+ "textwrap",
  "tokenizers",
  "tokio",
  "tree-sitter",
@@ -537,7 +540,9 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "unicode-segmentation",
  "ureq",
+ "url",
  "zip",
 ]
 
@@ -2619,6 +2624,16 @@ dependencies = [
  "thiserror",
  "tokenizers",
  "tree-sitter",
+]
+
+[[package]]
+name = "textwrap"
+version = "0.16.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ecfad6c3abc80a577f2b91c1e412ee57e7a060d430b553c1b0c940974ebcd49"
+dependencies = [
+ "icu_segmenter",
+ "unicode-width",
 ]
 
 [[package]]

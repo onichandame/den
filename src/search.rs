@@ -40,13 +40,56 @@ pub async fn search(
     max_passages: usize,
     prefix: Option<&str>,
 ) -> Result<Response> {
+    search_with_options(
+        pool,
+        root,
+        query,
+        vector,
+        SearchOptions {
+            limit,
+            max_passages,
+            prefix,
+            preview: false,
+        },
+    )
+    .await
+}
+
+pub struct SearchOptions<'a> {
+    pub limit: usize,
+    pub max_passages: usize,
+    pub prefix: Option<&'a str>,
+    /// Return the strongest original chunk in each merged span for text previews.
+    pub preview: bool,
+}
+
+pub async fn search_with_options(
+    pool: &SqlitePool,
+    root: &Path,
+    query: String,
+    vector: &[f32],
+    options: SearchOptions<'_>,
+) -> Result<Response> {
+    let SearchOptions {
+        limit,
+        max_passages,
+        prefix,
+        preview,
+    } = options;
     ensure!((1..=4096).contains(&limit), "file limit must be 1..4096");
     ensure!(max_passages > 0, "max passages must be positive");
     let mut count = limit.saturating_mul(8).clamp(1, 4096);
     loop {
         let candidates = database::nearest(pool, vector, count).await?;
         let exhausted = candidates.len() < count;
-        let mut response = aggregate(root, candidates, limit, max_passages, prefix);
+        let mut response = aggregate(
+            root,
+            candidates,
+            limit,
+            max_passages,
+            prefix,
+            preview.then_some(&query),
+        );
         response.query = query.clone();
         if response.results.len() >= limit || exhausted || count == 4096 {
             response.candidate_limit_reached =
@@ -57,12 +100,59 @@ pub async fn search(
     }
 }
 
+// Keep the actual best hit as well as the merged boundaries. A weaker
+// overlapping chunk can move the start far away from the useful text.
+struct Span<'a> {
+    first: &'a Candidate,
+    last: &'a Candidate,
+    best: &'a Candidate,
+}
+
+impl Span<'_> {
+    fn candidate(
+        self,
+        source: &str,
+        outline: &crate::markdown::Outline,
+        preview_query: Option<&str>,
+    ) -> Candidate {
+        let mut hit = self.best.clone();
+        if let Some(query) = preview_query {
+            let raw = hit.start_byte..hit.end_byte;
+            let focus = outline.preview(source, raw.clone(), query);
+            let position = |offset| {
+                let prefix = &source[raw.start..offset];
+                let line = hit.start_line + prefix.matches('\n').count();
+                let column = match prefix.rsplit_once('\n') {
+                    Some((_, last)) => 1 + last.chars().count(),
+                    None => hit.start_column + prefix.chars().count(),
+                };
+                (line, column)
+            };
+            let start = position(focus.start);
+            let end = position(focus.end);
+            (hit.start_line, hit.start_column) = start;
+            (hit.end_line, hit.end_column) = end;
+            hit.start_byte = focus.start;
+            hit.end_byte = focus.end;
+        } else {
+            hit.start_byte = self.first.start_byte;
+            hit.start_line = self.first.start_line;
+            hit.start_column = self.first.start_column;
+            hit.end_byte = self.last.end_byte;
+            hit.end_line = self.last.end_line;
+            hit.end_column = self.last.end_column;
+        }
+        hit
+    }
+}
+
 fn aggregate(
     root: &Path,
     candidates: Vec<Candidate>,
     limit: usize,
     max_passages: usize,
     prefix: Option<&str>,
+    preview_query: Option<&str>,
 ) -> Response {
     let mut groups: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates {
@@ -91,9 +181,9 @@ fn aggregate(
         } else {
             crate::markdown::Outline::default()
         };
-        let mut selected: Vec<Candidate> = Vec::new();
-        for hit in hits {
-            if hit.file_hash != file_hash || database::extract_candidate(&source, &hit).is_err() {
+        let mut selected: Vec<Span> = Vec::new();
+        for hit in &hits {
+            if hit.file_hash != file_hash || database::extract_candidate(&source, hit).is_err() {
                 if !stale_paths.contains(&path) {
                     stale_paths.push(path.clone());
                 }
@@ -101,22 +191,26 @@ fn aggregate(
             }
             let overlaps = selected
                 .iter()
-                .any(|s| hit.start_byte <= s.end_byte && hit.end_byte >= s.start_byte);
+                .any(|s| hit.start_byte <= s.last.end_byte && hit.end_byte >= s.first.start_byte);
             if selected.len() >= max_passages && !overlaps {
                 continue;
             }
-            selected.push(hit);
-            selected.sort_by_key(|s| s.start_byte);
-            let mut merged: Vec<Candidate> = Vec::new();
+            selected.push(Span {
+                first: hit,
+                last: hit,
+                best: hit,
+            });
+            selected.sort_by_key(|s| s.first.start_byte);
+            let mut merged: Vec<Span> = Vec::new();
             for next in selected.drain(..) {
-                if let Some(last) = merged.last_mut() {
-                    if next.start_byte <= last.end_byte {
-                        if next.end_byte > last.end_byte {
-                            last.end_byte = next.end_byte;
-                            last.end_line = next.end_line;
-                            last.end_column = next.end_column;
+                if let Some(previous) = merged.last_mut() {
+                    if next.first.start_byte <= previous.last.end_byte {
+                        if next.last.end_byte > previous.last.end_byte {
+                            previous.last = next.last;
                         }
-                        last.distance = last.distance.min(next.distance);
+                        if next.best.distance < previous.best.distance {
+                            previous.best = next.best;
+                        }
                         continue;
                     }
                 }
@@ -129,12 +223,13 @@ fn aggregate(
         }
         let distance = selected
             .iter()
-            .map(|s| s.distance)
+            .map(|s| s.best.distance)
             .min_by(f64::total_cmp)
             .unwrap();
         let passages = selected
             .into_iter()
-            .map(|mut candidate| {
+            .map(|span| {
+                let mut candidate = span.candidate(&source, &outline, preview_query);
                 let text = source[candidate.start_byte..candidate.end_byte].to_owned();
                 candidate.chunk_hash = crate::source::hash(text.as_bytes());
                 Passage {
@@ -180,7 +275,7 @@ mod tests {
         candidate.start_line = source[..start].bytes().filter(|b| *b == b'\n').count() + 1;
         candidate.end_line =
             candidate.start_line + source[start..end].bytes().filter(|b| *b == b'\n').count();
-        let response = aggregate(root, vec![candidate], 1, 3, None);
+        let response = aggregate(root, vec![candidate], 1, 3, None, None);
         let passage = &response.results[0].passages[0];
         assert_eq!(passage.document_title.as_deref(), Some("den Decisions"));
         assert_eq!(
@@ -296,6 +391,7 @@ mod tests {
             2,
             2,
             None,
+            None,
         );
         assert_eq!(response.results.len(), 2);
         assert_eq!(response.results[0].path, "a.md");
@@ -308,6 +404,46 @@ mod tests {
             passages[0].candidate.chunk_hash,
             crate::source::hash(b"abcdefgh")
         );
+    }
+
+    #[test]
+    fn preview_locates_matching_section_in_a_multi_section_chunk() {
+        let source = include_str!("../docs/decisions.md");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let end = source.find("## D-004").unwrap();
+        let candidate = hit("docs/decisions.md", source, 0, end, 0.1);
+        let response = aggregate(root, vec![candidate], 1, 1, None, Some("staged blob"));
+        let passage = &response.results[0].passages[0];
+        assert!(passage.text.starts_with("The pre-commit integration"));
+        assert_eq!(
+            source.lines().nth(passage.candidate.start_line - 1),
+            passage.text.lines().next()
+        );
+        assert!(passage.section_paths[0][1].starts_with("D-003"));
+    }
+
+    #[test]
+    fn merged_preview_starts_at_best_chunk_and_json_keeps_full_span() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "# Manual\n## Intro\nOld context.\n## Reading\nBest answer.";
+        std::fs::write(dir.path().join("manual.md"), text).unwrap();
+        let start = text.find("Best answer").unwrap();
+        let run = |preview| {
+            let mut best = hit("manual.md", text, start, text.len(), 0.1);
+            best.start_line = 5;
+            let earlier = hit("manual.md", text, 0, start + 4, 0.4);
+            aggregate(dir.path(), vec![earlier, best], 1, 1, None, preview)
+        };
+        let response = run(Some("best"));
+        let preview = &response.results[0].passages[0];
+        assert_eq!(preview.text, "Best answer.");
+        assert_eq!(preview.candidate.start_line, 5);
+        assert_eq!(preview.section_paths[0], ["Manual", "Reading"]);
+        let json = run(None);
+        let full = &json.results[0].passages[0];
+        assert_eq!(full.text, text);
+        assert_eq!(full.candidate.start_line, 1);
+        assert_eq!(full.candidate.distance, 0.1);
     }
 
     #[test]
@@ -324,6 +460,7 @@ mod tests {
             1,
             3,
             None,
+            None,
         );
         assert_eq!(response.results[0].path, "b.md");
         assert_eq!(response.stale_paths, ["a.md"]);
@@ -333,6 +470,7 @@ mod tests {
             1,
             3,
             Some("a"),
+            None,
         );
         assert!(response.results.is_empty());
     }

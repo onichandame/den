@@ -1,3 +1,5 @@
+mod preview;
+
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use den::search::Response as SearchResponse;
@@ -170,19 +172,19 @@ struct SearchArgs {
     #[arg(value_name = "QUERY", required = true)]
     query: String,
 
-    /// Maximum number of ranked files to return (1..4096).
-    #[arg(short = 'n', long, default_value_t = 10, value_name = "COUNT", value_parser = parse_file_limit)]
+    /// Maximum number of ranked files to return (1..4096, JSON defaults to 10).
+    #[arg(short = 'n', long, default_value_t = 5, default_value_if("json", "true", "10"), value_name = "COUNT", value_parser = parse_file_limit)]
     limit: usize,
 
-    /// Maximum non-overlapping passages per file.
-    #[arg(long, default_value_t = 3, value_parser = parse_file_limit)]
+    /// Maximum passages per file (JSON defaults to 3).
+    #[arg(long, default_value_t = 1, default_value_if("json", "true", "3"), value_parser = parse_file_limit)]
     max_passages: usize,
 
     /// Restrict the search to a repository-relative path prefix.
     #[arg(long, value_name = "PATH")]
     path: Option<String>,
 
-    /// Print machine-readable JSON results.
+    /// Print complete passages in source order as JSON.
     #[arg(long)]
     json: bool,
 
@@ -388,9 +390,10 @@ async fn index_via_daemon(_: IndexArgs) -> Result<den::index::Summary> {
 
 #[cfg(feature = "bekko")]
 async fn search(args: SearchArgs) -> Result<()> {
+    let started = Instant::now();
     let root = repository(args.repo.as_deref())?;
     let socket = socket_path(&root);
-    if try_daemon_search(&socket, &args).await.is_ok() {
+    if try_daemon_search(&root, &args, started).await.is_ok() {
         return Ok(());
     }
     let current = std::env::current_exe()?;
@@ -410,7 +413,7 @@ async fn search(args: SearchArgs) -> Result<()> {
     let _child = command.spawn().context("start den daemon")?;
     // Model/session loading can take several seconds on the first request.
     for _ in 0..600 {
-        if try_daemon_search(&socket, &args).await.is_ok() {
+        if try_daemon_search(&root, &args, started).await.is_ok() {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -422,8 +425,8 @@ async fn search(args: SearchArgs) -> Result<()> {
 }
 
 #[cfg(unix)]
-async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
-    let mut stream = LocalSocketStream::connect(socket_name(socket)?).await?;
+async fn try_daemon_search(root: &Path, args: &SearchArgs, started: Instant) -> Result<()> {
+    let mut stream = LocalSocketStream::connect(socket_name(&socket_path(root))?).await?;
     let request = DaemonRequest {
         method: "search",
         query: &args.query,
@@ -444,7 +447,7 @@ async fn try_daemon_search(socket: &Path, args: &SearchArgs) -> Result<()> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await?;
     let response: SearchResponse = serde_json::from_str(&line)?;
-    print_response(&response, args.json);
+    print_response(&response, args.json, started.elapsed(), root);
     Ok(())
 }
 
@@ -464,7 +467,7 @@ async fn try_daemon_index(
 }
 
 #[cfg(not(unix))]
-async fn try_daemon_search(_: &Path, _: &SearchArgs) -> Result<()> {
+async fn try_daemon_search(_: &Path, _: &SearchArgs, _: Instant) -> Result<()> {
     anyhow::bail!("daemon currently requires Unix domain sockets")
 }
 
@@ -653,14 +656,17 @@ async fn handle_daemon(
         return Ok(());
     }
     let embedding = state.model.lock().unwrap().embed(&request.query)?;
-    let response = den::search::search(
+    let response = den::search::search_with_options(
         &state.pool,
         &state.root,
         request.query,
         &embedding.vector,
-        request.limit,
-        request.max_passages,
-        request.path.as_deref(),
+        den::search::SearchOptions {
+            limit: request.limit,
+            max_passages: request.max_passages,
+            prefix: request.path.as_deref(),
+            preview: !request.json,
+        },
     )
     .await?;
     let output = serde_json::to_string(&response)?;
@@ -704,36 +710,12 @@ fn socket_name(path: &Path) -> Result<interprocess::local_socket::Name<'static>>
         .context("create local socket name")
 }
 
-fn print_response(response: &SearchResponse, json: bool) {
+fn print_response(response: &SearchResponse, json: bool, elapsed: Duration, root: &Path) {
     if json {
         println!("{}", serde_json::to_string_pretty(response).unwrap());
         return;
     }
-    for (index, result) in response.results.iter().enumerate() {
-        println!(
-            "{}. {}  distance={:.4}  passages={}\n",
-            index + 1,
-            result.path,
-            result.distance,
-            result.passages.len()
-        );
-        for passage in &result.passages {
-            if let Some(title) = &passage.document_title {
-                println!("   Title: {title}");
-            }
-            for path in &passage.section_paths {
-                println!("   Section: {}", path.join(" > "));
-            }
-            println!(
-                "   -- L{}:{}-L{}:{} --\n{}\n",
-                passage.candidate.start_line,
-                passage.candidate.start_column,
-                passage.candidate.end_line,
-                passage.candidate.end_column,
-                passage.text
-            );
-        }
-    }
+    print!("{}", preview::render(response, elapsed, root));
     if response.candidate_limit_reached {
         eprintln!("warning: candidate limit reached before enough matching files were found");
     }
@@ -742,9 +724,6 @@ fn print_response(response: &SearchResponse, json: bool) {
             "warning: {} stale result(s) were filtered; run `den index`",
             response.stale_paths.len()
         );
-    }
-    if response.results.is_empty() {
-        println!("No semantic matches.");
     }
 }
 
@@ -832,6 +811,22 @@ mod tests {
     #[test]
     fn open_is_not_a_supported_command() {
         assert!(Cli::try_parse_from(["den", "open", "decisions.md"]).is_err());
+    }
+
+    #[test]
+    fn text_and_json_defaults_yield_to_explicit_limits() {
+        for (extra, expected) in [
+            (vec![], (5, 1)),
+            (vec!["--json"], (10, 3)),
+            (vec!["-n", "7", "--max-passages", "4"], (7, 4)),
+            (vec!["--max-passages", "2", "--json", "-n", "9"], (9, 2)),
+        ] {
+            let args = ["den", "search", "query"].into_iter().chain(extra);
+            let Command::Search(args) = Cli::try_parse_from(args).unwrap().command else {
+                unreachable!()
+            };
+            assert_eq!((args.limit, args.max_passages), expected);
+        }
     }
 
     #[test]

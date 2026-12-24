@@ -1,10 +1,12 @@
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// Heading context comes only from Markdown syntax, without document conventions.
 #[derive(Default)]
 pub struct Outline {
     pub title: Option<String>,
-    sections: Vec<(usize, Vec<String>)>,
+    sections: Vec<(Range<usize>, Vec<String>)>,
 }
 
 impl Outline {
@@ -16,7 +18,7 @@ impl Outline {
         for (event, range) in Parser::new(source).into_offset_iter() {
             match event {
                 Event::Start(Tag::Heading { level, .. }) => {
-                    heading = Some((range.start, level as u8));
+                    heading = Some((range, level as u8));
                     text.clear();
                 }
                 Event::Text(value) | Event::Code(value) if heading.is_some() => {
@@ -47,6 +49,46 @@ impl Outline {
         outline
     }
 
+    /// Focus a text preview on one section of the best semantic chunk.
+    /// Ties (including no literal overlap) keep the first available body.
+    pub(crate) fn preview(&self, source: &str, chunk: Range<usize>, query: &str) -> Range<usize> {
+        let mut best = None;
+        let terms = query.to_lowercase();
+        let mut consider = |start: usize, body: usize, end: usize| {
+            if body >= end {
+                return;
+            }
+            let trimmed = source[body..end].trim_start();
+            if trimmed.is_empty() {
+                return;
+            }
+            let section = source[start..end].to_lowercase();
+            let score = terms
+                .unicode_words()
+                .filter(|word| section.contains(word))
+                .map(|word| word.chars().count())
+                .sum::<usize>();
+            if best.as_ref().is_none_or(|(old, _)| score > *old) {
+                best = Some((score, end - trimmed.len()..end));
+            }
+        };
+        let mut start = chunk.start;
+        let mut body = start;
+        for (heading, _) in &self.sections {
+            if heading.start >= chunk.end {
+                break;
+            }
+            if heading.end <= chunk.start {
+                continue;
+            }
+            consider(start, body, heading.start);
+            start = heading.start.max(chunk.start);
+            body = heading.end;
+        }
+        consider(start, body, chunk.end);
+        best.map_or(chunk, |(_, range)| range)
+    }
+
     /// Include the opening context and every heading entered within the excerpt.
     pub fn paths(&self, start: usize, end: usize) -> Vec<Vec<String>> {
         let mut paths = Vec::new();
@@ -54,7 +96,7 @@ impl Outline {
             .sections
             .iter()
             .rev()
-            .find(|(offset, _)| *offset <= start)
+            .find(|(offset, _)| offset.start <= start)
         {
             if !path.is_empty() {
                 paths.push(path.clone());
@@ -63,7 +105,7 @@ impl Outline {
         for (_, path) in self
             .sections
             .iter()
-            .filter(|(offset, _)| *offset > start && *offset < end)
+            .filter(|(offset, _)| offset.start > start && offset.start < end)
         {
             if !path.is_empty() && !paths.contains(path) {
                 paths.push(path.clone());

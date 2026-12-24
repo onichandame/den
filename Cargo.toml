@@ -1,6 +1,6 @@
 [package]
 name = "den"
-version = "0.1.2"
+version = "0.1.4"
 edition = "2021"
 description = "Local-first semantic index for Git-tracked repository knowledge"
 license = "MIT"
@@ -32,6 +32,11 @@ tree-sitter-go = "=0.25.0"
 tree-sitter-bash = "=0.25.1"
 ignore = "=0.4.33"
 indicatif = "0.18"
+console = "0.16"
+aho-corasick = "1.1"
+url = "2.5"
+textwrap = { version = "0.16", default-features = false, features = ["unicode-width", "std", "unicode-linebreak"] }
+unicode-segmentation = "1.13"
 ureq = { version = "2.12", features = ["tls"] }
 flate2 = "1"
 tar = "0.4"

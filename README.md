@@ -61,24 +61,48 @@ Versions below `1.0.0` are beta and do not promise forward compatibility.
 
 `den index --staged` reads staged blobs; ordinary `index` reads the working
 copies of tracked files. `--all` forces rebuilding the selected content.
-Search returns ranked files, with matching passages grouped under each path.
-`--limit 10` limits files; `--max-passages 3` limits passages per file.
-Files rank by their best matching passage, not by the number of chunks.
-Passages appear in source order and overlapping hits are merged without
-repeating text. `search --json` returns the same file groups, passage text,
-hashes, and exact source locations. Modified source hashes are filtered from
-results with a request to re-index. Search currently supports semantic
-retrieval only; there is no `--mode` flag.
 
-Markdown passages include the document's first H1 title (when present) and
-heading paths for the sections covered by the passage. Existing ATX and Setext
-headings are recognized without frontmatter or a required heading hierarchy.
-Unstructured documents remain searchable. These labels provide source context,
-not an assessment of whether the content is current; introductory notices are
-not automatically included. This feature does not require re-indexing.
+## Reading search results
 
-After upgrading from a version with flat search results, stop the old worker
-with `den daemon stop` before searching. No index rebuild is required.
+`den search` shows up to five files, ranked by each file's closest semantic
+match. Each entry includes its title or filename, the path and first displayed
+line, the Markdown section when available, and up to four preview lines.
+The footer counts files and shows elapsed time including worker startup.
+Use `-n` / `--limit` to change the file count and `--max-passages` to show
+more previews per file, strongest match first.
+
+```sh
+den search "what happens during commit"
+den search "what happens during commit" -n 8 --max-passages 2
+den search "what happens during commit" --json
+```
+
+For scripts, `--json` keeps the previous defaults of ten files and three
+passages per file. It returns complete, overlapping or touching hits merged
+in source order with distances, hashes and exact source locations. Explicit
+limits apply to both formats. Files with changed hashes are filtered out.
+Run `den index` to refresh them.
+
+Markdown titles and section paths come from existing ATX and Setext headings.
+No frontmatter is required. The preview uses the best chunk in each merged
+passage and prefers a section containing words from the query. This only
+affects which lines appear in a preview. Search uses semantic ranking.
+
+In a terminal, den formats Markdown lists, quotations, code and simple tables
+within the four-line preview. Long cells may end in an ellipsis. Document
+links show their labels. On terminals with OSC 8 support, the cyan file path
+opens the local file. The number beside it gives the source line.
+Yellow marks literal query matches, including adjacent Chinese characters.
+Semantic matches can appear without any highlighted words.
+
+Set `NO_COLOR` to suppress colors and hyperlinks while keeping the terminal
+layout. Redirecting or piping stdout keeps plain previews with Markdown
+syntax and no terminal escapes. Use `--json` for complete source excerpts.
+
+After upgrading, run `den daemon stop` to pick up the new preview selection
+logic. The next search starts an updated worker. No index rebuild is required.
+
+## Storage and releases
 
 Model and runtime files persist in the platform user data directory
 (`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux). `--data-dir` overrides

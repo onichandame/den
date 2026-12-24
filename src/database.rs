@@ -73,7 +73,7 @@ pub fn vector_blob(vector: &[f32]) -> Result<Vec<u8>> {
         .collect())
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Candidate {
     pub path: String,
     pub file_hash: String,
