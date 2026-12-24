@@ -61,11 +61,22 @@ transaction. `--all` forces the existing full rebuild path; it does not create
 a second index implementation. The client still prints the normal index
 summary after the daemon returns.
 
+For a staged request the client asks Git for the absolute index path and
+sends it to the worker. A partial commit can use a temporary index while
+the same worker serves ordinary requests before and after the hook. The
+worker uses that request's index to freeze and revalidate the staged tree.
+Restart an older worker with `den daemon stop` before using the updated
+hook. The next command will start the new worker.
+
 ## Verification
 
 Run `cargo test --locked --test search_cli -- --ignored --test-threads=1`
 with Git installed. The test uses a temporary repository with the project's
 tracking rules and `docs/decisions.md`. It downloads the pinned model and
 runtime if needed. It checks staged evidence, all search formats, repository
-isolation, concurrent startup, error recovery and shutdown. The Windows
-workflow runs it on both native architectures before packaging.
+isolation, concurrent startup, error recovery and shutdown. A second test
+uses `git hook run pre-commit` in a temporary repository with
+`core.autocrlf=true`. It checks a CRLF checkout against the staged LF
+blob, a rejected update through a temporary Git index, and a staged
+deletion. The Windows workflow runs both tests on each native architecture
+before packaging.

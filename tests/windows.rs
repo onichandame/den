@@ -1,21 +1,42 @@
 //! Native Windows checks, including the scope of the experimental CLI.
 #![cfg(windows)]
 
+#[cfg(feature = "bekko")]
 use den::models::ModelStore;
 use std::{fs, process::Command};
 
 #[test]
-fn unsupported_hook_fails_before_touching_the_repository() {
-    let dir = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_den"))
-        .current_dir(dir.path())
-        .arg("install-hook")
-        .output()
+fn installed_hook_uses_shell_compatible_executable_path() {
+    let dir = tempfile::Builder::new()
+        .prefix("den's 测试 ")
+        .tempdir()
         .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("hook"), "{stderr}");
-    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    let root = dir.path();
+    let binary = root.join("den test.exe");
+    fs::copy(env!("CARGO_BIN_EXE_den"), &binary).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "core.hooksPath", ".git/hooks"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let status = Command::new(&binary)
+        .current_dir(root)
+        .arg("install-hook")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let script = fs::read_to_string(root.join(".git/hooks/pre-commit")).unwrap();
+    assert!(script.starts_with("#!/bin/sh\n"));
+    assert!(!script.contains('\r'));
+    assert!(!script.contains("//?/"));
+    assert!(script.contains(r"den'\''s 测试 "));
+    assert!(script.contains("/den test.exe' index --staged"));
 }
 
 #[cfg(feature = "bekko")]

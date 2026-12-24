@@ -90,6 +90,9 @@ pub async fn connect(
     drop(initializing);
     let mut command = Command::new(std::env::current_exe()?);
     command
+        // A partial commit may have a temporary Git index. Each staged
+        // request supplies its own index, even when the worker stays warm.
+        .env_remove("GIT_INDEX_FILE")
         .args(["daemon", "start", "--foreground", "--repo"])
         .arg(root)
         .stdin(Stdio::null())

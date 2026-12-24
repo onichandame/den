@@ -84,6 +84,108 @@ fn invalid_project_reference_reports_the_child_error() {
 }
 
 #[test]
+#[ignore = "runs the Git hook with the pinned Bekko model and ONNX Runtime"]
+fn git_hook_indexes_the_active_index_and_accepts_crlf_checkout() {
+    let dir = tempfile::Builder::new()
+        .prefix("den's 验收 ")
+        .tempdir()
+        .unwrap();
+    let root = dir.path();
+    let path = "docs/decisions.md";
+    let query = "The pre-commit integration must read the exact staged blob";
+    let source = include_str!("../docs/decisions.md").replace("\r\n", "\n");
+    run(root, "git", &["init", "-q"]);
+    run(root, "git", &["config", "core.hooksPath", ".git/hooks"]);
+    run(root, "git", &["config", "core.autocrlf", "true"]);
+    run(root, "git", &["config", "core.safecrlf", "false"]);
+    let _worker = Worker(root);
+    // Exercise quoting of the executable path as well as the repository path.
+    let binary = root.join(format!("den test{}", std::env::consts::EXE_SUFFIX));
+    if fs::hard_link(DEN, &binary).is_err() {
+        fs::copy(DEN, &binary).unwrap();
+    }
+    run(root, binary.to_str().unwrap(), &["install-hook"]);
+    fs::write(
+        root.join(".gitattributes"),
+        include_str!("../.gitattributes"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join(path), &source).unwrap();
+    run(root, "git", &["add", ".gitattributes", path]);
+    assert_eq!(run(root, "git", &["show", ":docs/decisions.md"]), source);
+    fs::write(root.join(path), "Unstaged change\r\n").unwrap();
+    let hook = ["hook", "run", "pre-commit"];
+    run(root, "git", &hook);
+    let search = || -> serde_json::Value {
+        serde_json::from_str(&run(root, DEN, &["search", query, "--json"])).unwrap()
+    };
+    let dirty = search();
+    assert_eq!(dirty["stale_paths"], serde_json::json!([path]));
+    assert_eq!(dirty["results"], serde_json::json!([]));
+    run(root, "git", &["checkout-index", "-f", "--", path]);
+    let checkout = fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(checkout, source.replace('\n', "\r\n"));
+    let clean = search();
+    assert_eq!(clean["stale_paths"], serde_json::json!([]));
+    let file = &clean["results"][0];
+    assert_eq!(file["path"], path);
+    let hits = file["passages"].as_array().unwrap();
+    assert!(hits
+        .iter()
+        .any(|p| p["text"].as_str().unwrap().contains(query)));
+    for hit in hits {
+        let start = hit["start_byte"].as_u64().unwrap() as usize;
+        let end = hit["end_byte"].as_u64().unwrap() as usize;
+        assert_eq!(hit["text"], &source[start..end]);
+        assert_eq!(hit["file_hash"], den::source::hash(source.as_bytes()));
+        assert_eq!(
+            hit["chunk_hash"],
+            den::source::hash(&source.as_bytes()[start..end])
+        );
+    }
+    let line = source.lines().position(|s| s.contains(query)).unwrap() + 1;
+    let compact = run(root, DEN, &["search", query, "--compact"]);
+    assert!(compact.contains(&format!("{path}:{line}")), "{compact}");
+    #[cfg(windows)]
+    assert_eq!(
+        run(
+            root,
+            DEN,
+            &["search", query, "--compact", "--path", r"docs\"]
+        ),
+        compact
+    );
+
+    // Partial commits can supply a temporary index to an already warm worker.
+    // A bad blob in that index must block the hook and leave the old data intact.
+    let alternate = ".git/alternate index";
+    fs::copy(root.join(".git/index"), root.join(alternate)).unwrap();
+    fs::write(root.join(path), b"binary\0data").unwrap();
+    let with_index = |args: &[&str]| {
+        command(root, "git", args)
+            .env("GIT_INDEX_FILE", alternate)
+            .output()
+            .unwrap()
+    };
+    let added = with_index(&["add", path]);
+    assert!(added.status.success(), "{added:?}");
+    fs::write(root.join(path), &checkout).unwrap();
+    let blocked = with_index(&hook);
+    assert!(!blocked.status.success(), "{blocked:?}");
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("binary content"),
+        "{blocked:?}"
+    );
+    assert_eq!(search(), clean);
+    run(root, "git", &hook);
+    assert_eq!(search(), clean);
+    run(root, "git", &["update-index", "--force-remove", "--", path]);
+    run(root, "git", &hook);
+    assert_eq!(search()["results"], serde_json::json!([]));
+}
+
+#[test]
 #[ignore = "uses the pinned Bekko model and ONNX Runtime, downloading them if absent"]
 fn search_formats_use_the_same_indexed_git_snapshot() {
     let dir = tempfile::Builder::new()

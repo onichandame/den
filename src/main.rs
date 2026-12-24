@@ -280,10 +280,10 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         },
-        #[cfg(unix)]
-        Command::InstallHook(args) => install_hook(args)?,
-        #[cfg(windows)]
-        Command::InstallHook(_) => anyhow::bail!("install-hook is not yet supported on Windows"),
+        Command::InstallHook(args) => {
+            let root = repository(args.repo.as_deref().map(Path::new))?;
+            den::hook::install(&root, args.force)?;
+        }
         Command::Index(args) => {
             let json = args.json;
             let summary = index_via_daemon(args).await?;
@@ -302,44 +302,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Daemon { command } => daemon(command).await?,
         Command::Status(args) => daemon_status(args.repo.map(PathBuf::from)).await?,
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn install_hook(args: InstallHookArgs) -> Result<()> {
-    let root = repository(args.repo.as_deref().map(Path::new))?;
-    let hook = root.join(".git/hooks/pre-commit");
-    let binary = std::env::current_exe()?;
-    let marker = "# den-managed-pre-commit-v1";
-    let binary = binary.to_string_lossy().replace('\'', "'\\''");
-    let script = format!(
-        "#!/bin/sh\nset -eu\n{marker}\nexec '{binary}' index --staged --repo \"$(git rev-parse --show-toplevel)\"\n"
-    );
-    if hook.exists() {
-        let existing = std::fs::read_to_string(&hook).unwrap_or_default();
-        if existing.contains(marker) {
-            println!(
-                "den pre-commit hook is already installed at {}",
-                hook.display()
-            );
-        } else {
-            println!(
-                "Existing hook found at {}; add this script manually:\n\n{}",
-                hook.display(),
-                script
-            );
-        }
-        return Ok(());
-    }
-    std::fs::create_dir_all(hook.parent().context("missing hook parent")?)?;
-    std::fs::write(&hook, script)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&hook)?.permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&hook, permissions)?;
-    }
-    println!("installed den pre-commit hook at {}", hook.display());
     Ok(())
 }
 
@@ -374,6 +336,10 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
         path: None,
         json: args.json,
         staged: args.staged,
+        index_file: args
+            .staged
+            .then(|| den::source::git_path(&root, &["--git-path", "index"]))
+            .transpose()?,
         all: args.all,
         threads: args.threads,
         chunk_tokens: args.chunk_tokens,
@@ -391,11 +357,15 @@ async fn search(args: SearchArgs) -> Result<()> {
         query: &args.query,
         limit: args.limit,
         max_passages: args.max_passages,
+        #[cfg(windows)]
+        path: args.path.as_ref().map(|p| p.replace('\\', "/")),
+        #[cfg(not(windows))]
         path: args.path.clone(),
         // The worker uses this existing field to request complete merged ranges.
         // Formatting (including JSON serialization) stays in the client.
         json: args.json || args.full || args.debug,
         staged: false,
+        index_file: None,
         all: false,
         threads: args.threads,
         chunk_tokens: 240,
@@ -575,6 +545,7 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         let options = den::index::Options {
             repo: Some(state.root.clone()),
             staged: request.staged,
+            index_file: request.index_file,
             all: request.all,
             json: request.json,
             data_dir: None,
@@ -702,6 +673,7 @@ struct DaemonRequest<'a> {
     path: Option<String>,
     json: bool,
     staged: bool,
+    index_file: Option<PathBuf>,
     all: bool,
     threads: u16,
     chunk_tokens: u16,
@@ -718,6 +690,7 @@ impl DaemonRequest<'static> {
             path: None,
             json: false,
             staged: false,
+            index_file: None,
             all: false,
             threads: 1,
             chunk_tokens: 240,
@@ -738,6 +711,7 @@ struct DaemonRequestOwned {
     json: bool,
     #[serde(default)]
     staged: bool,
+    index_file: Option<PathBuf>,
     #[serde(default)]
     all: bool,
     #[serde(default = "default_threads")]

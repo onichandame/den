@@ -174,3 +174,12 @@ for full, debug and JSON output. No reindexing is needed.
 
 In compact terminal output, shorten long paths to keep titles and line
 numbers visible. Use the full path for OSC 8 links and piped output.
+
+## D-017: Git line ending conversion
+
+For text files that Git normalizes to LF on staging, a CRLF checkout
+is valid if removing the extra carriage returns reproduces the indexed
+file hash. Verify chunk hashes and interpret JSON byte offsets in that
+LF representation. Worktree indexing and files marked `-text` require
+byte-for-byte matches. Refresh the conversion rule even when a change
+to Git attributes leaves the file contents and vectors unchanged.

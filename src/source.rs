@@ -20,13 +20,37 @@ pub fn repository(path: Option<&Path>) -> Result<PathBuf> {
     let cwd = path
         .map(Path::to_path_buf)
         .unwrap_or(std::env::current_dir()?);
-    let output = git(&cwd, &["rev-parse", "--show-toplevel"], None)?;
-    let root = std::str::from_utf8(&output)?.trim_end_matches('\n');
-    Ok(PathBuf::from(root).canonicalize()?)
+    Ok(git_path(&cwd, &["--show-toplevel"])?.canonicalize()?)
+}
+
+pub fn git_path(root: &Path, args: &[&str]) -> Result<PathBuf> {
+    let mut command = vec!["rev-parse", "--path-format=absolute"];
+    command.extend_from_slice(args);
+    let output = git(root, &command, None)?;
+    let path = std::str::from_utf8(&output)?;
+    let path = PathBuf::from(path.strip_suffix('\n').unwrap_or(path));
+    ensure!(
+        path.is_absolute(),
+        "expected absolute path from git rev-parse"
+    );
+    Ok(path)
 }
 
 pub(crate) fn git(root: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    git_with_index(root, args, input, None)
+}
+
+fn git_with_index(
+    root: &Path,
+    args: &[&str],
+    input: Option<Vec<u8>>,
+    index_file: Option<&Path>,
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
+    if let Some(index) = index_file {
+        ensure!(index.is_absolute(), "expected absolute Git index path");
+        command.env("GIT_INDEX_FILE", index);
+    }
     #[cfg(windows)]
     {
         // A detached worker has no console for child Git processes to inherit.
@@ -67,23 +91,130 @@ pub(crate) fn git(root: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<
     Ok(output.stdout)
 }
 
+#[cfg(any(windows, test))]
+fn windows_component(part: &str) -> bool {
+    // Win32 resolves these names as devices even with a file extension.
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    !part.is_empty()
+        && !part.ends_with(['.', ' '])
+        && !part.bytes().any(|b| b < 32 || br#"<>:"\|?*"#.contains(&b))
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !port.is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+}
+
+fn validate_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.split('/').any(|part| matches!(part, "" | "." | "..")),
+        "unsafe source path: {path}"
+    );
+    let top = path.split('/').next().unwrap();
+    ensure!(
+        top != ".den" && !(cfg!(windows) && top.eq_ignore_ascii_case(".den")),
+        "cannot index den's own state: {path}"
+    );
+    #[cfg(windows)]
+    ensure!(
+        path.split('/').all(windows_component),
+        "invalid Windows source path: {path}"
+    );
+    Ok(())
+}
+
+pub(crate) fn read_worktree(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    validate_path(path)?;
+    let full = root.join(path);
+    let metadata = match fs::symlink_metadata(&full) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("read {path}")),
+    };
+    ensure!(
+        metadata.is_file(),
+        "{path}: expected a regular worktree file"
+    );
+    let canonical = full.canonicalize()?;
+    let relative = canonical
+        .strip_prefix(root.canonicalize()?)
+        .with_context(|| format!("{path}: path escapes repository"))?;
+    // A junction or symlink in a parent directory can redirect an otherwise
+    // ordinary Git path back into the local state directory.
+    if let Some(first) = relative.iter().next().and_then(|part| part.to_str()) {
+        validate_path(first)?;
+    }
+    Ok(Some(
+        fs::read(full).with_context(|| format!("read {path}"))?,
+    ))
+}
+
+fn core_autocrlf(root: &Path) -> Result<bool> {
+    let args = [
+        "config",
+        "--type=bool-or-str",
+        "--default=false",
+        "--get",
+        "core.autocrlf",
+    ];
+    let value = git(root, &args, None)?;
+    Ok(matches!(value.trim_ascii(), b"true" | b"input"))
+}
+
+fn converts_crlf(text: &[u8], eol: &[u8], crlf: &[u8], autocrlf: bool) -> bool {
+    // Legacy crlf is used only in the absence of a text attribute. Both
+    // core.autocrlf=input and eol=lf still clean CRLF on the way into Git.
+    match text {
+        b"unset" => false,
+        b"set" | b"auto" => true,
+        _ => match crlf {
+            b"unset" => false,
+            b"set" | b"input" => true,
+            _ => matches!(eol, b"lf" | b"crlf") || autocrlf,
+        },
+    }
+}
+
 #[derive(Debug)]
 pub struct SourceFile {
     pub path: String,
     pub text: String,
     pub hash: String,
+    pub allow_crlf: bool,
 }
 
 #[derive(Debug)]
 pub struct Snapshot {
     pub files: Vec<SourceFile>,
     pub tree: Option<String>,
+    index_file: Option<PathBuf>,
 }
 
 impl Snapshot {
     pub fn capture(root: &Path, staged: bool) -> Result<Self> {
+        Self::capture_with_index(root, staged, None)
+    }
+
+    pub(crate) fn capture_with_index(
+        root: &Path,
+        staged: bool,
+        index_file: Option<PathBuf>,
+    ) -> Result<Self> {
         let tree = staged
-            .then(|| git(root, &["write-tree"], None))
+            .then(|| git_with_index(root, &["write-tree"], None, index_file.as_deref()))
             .transpose()?
             .map(|bytes| String::from_utf8(bytes).map(|s| s.trim().to_owned()))
             .transpose()?;
@@ -125,52 +256,53 @@ impl Snapshot {
             args.push(&source_arg);
         }
         args.extend(["--stdin", "den-knowledge"]);
+        if staged {
+            args.extend(["text", "eol", "crlf"]);
+        }
+        let autocrlf = staged && core_autocrlf(root)?;
         let attrs = git(root, &args, Some(input))?;
-        let fields: Vec<_> = attrs.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
-        ensure!(
-            fields.len().is_multiple_of(3),
-            "invalid Git attribute result"
-        );
+        let mut fields = attrs.split(|b| *b == 0);
         let mut files = Vec::new();
-        for record in fields.as_chunks::<3>().0 {
-            if matches!(record[2], b"unset" | b"unspecified") {
+        #[cfg(windows)]
+        let mut selected = std::collections::HashSet::new();
+        for (path, (mode, oid)) in entries {
+            // check-attr -z emits path, attribute, value for each requested
+            // attribute of every input path. Empty values are significant.
+            let mut attr = |name: &[u8]| {
+                ensure!(
+                    fields.next() == Some(path.as_bytes()) && fields.next() == Some(name),
+                    "invalid Git attribute record for {path}"
+                );
+                fields.next().context("missing Git attribute value")
+            };
+            let value = attr(b"den-knowledge")?;
+            let converts =
+                staged && converts_crlf(attr(b"text")?, attr(b"eol")?, attr(b"crlf")?, autocrlf);
+            if matches!(value, b"unset" | b"unspecified") {
                 continue;
             }
-            let path = std::str::from_utf8(record[0])?;
             ensure!(
-                record[2] == b"set",
+                value == b"set",
                 "{path}: use den-knowledge or -den-knowledge without a value"
             );
-            ensure!(
-                !path.starts_with(".den/"),
-                "cannot index den's own state: {path}"
-            );
-            let (mode, oid) = entries
-                .get(path)
-                .context("attribute path absent from Git listing")?;
             ensure!(
                 matches!(mode.as_str(), "100644" | "100755"),
                 "{path}: only regular files are supported (no symlinks or submodules)"
             );
+            #[cfg(windows)]
+            ensure!(
+                selected.insert(path.to_lowercase()),
+                "ambiguous Windows source path: {path}"
+            );
             let bytes = if staged {
-                git(root, &["cat-file", "blob", oid], None)?
+                validate_path(&path)?;
+                git(root, &["cat-file", "blob", &oid], None)?
+            } else if let Some(bytes) = read_worktree(root, &path)? {
+                bytes
             } else {
-                let full = root.join(path);
-                let metadata = match fs::symlink_metadata(&full) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error).with_context(|| format!("read {path}")),
-                };
-                ensure!(
-                    metadata.is_file(),
-                    "{path}: expected a regular worktree file"
-                );
-                ensure!(
-                    full.canonicalize()?.starts_with(root),
-                    "{path}: path escapes repository"
-                );
-                fs::read(full).with_context(|| format!("read {path}"))?
+                continue;
             };
+            let allow_crlf = converts && !bytes.contains(&b'\r');
             ensure!(
                 !bytes.contains(&0),
                 "{path}: binary content is not supported"
@@ -179,26 +311,63 @@ impl Snapshot {
             let text = String::from_utf8(bytes)
                 .with_context(|| format!("{path}: content must be UTF-8"))?;
             files.push(SourceFile {
-                path: path.to_owned(),
+                path,
                 text,
                 hash: digest,
+                allow_crlf,
             });
         }
-        files.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(Self { files, tree })
+        Ok(Self {
+            files,
+            tree,
+            index_file,
+        })
     }
 
     pub fn validate(&self, root: &Path, staged: bool) -> Result<()> {
-        let latest = Self::capture(root, staged)?;
+        let latest = Self::capture_with_index(root, staged, self.index_file.clone())?;
         let same = self.tree == latest.tree
             && self
                 .files
                 .iter()
-                .map(|f| (&f.path, &f.hash))
-                .eq(latest.files.iter().map(|f| (&f.path, &f.hash)));
+                .map(|f| (&f.path, &f.hash, f.allow_crlf))
+                .eq(latest
+                    .files
+                    .iter()
+                    .map(|f| (&f.path, &f.hash, f.allow_crlf)));
         if !same {
             bail!("source changed during indexing; previous index retained, rerun den index");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_device_names_and_aliases_are_invalid() {
+        for part in [
+            "NUL.txt",
+            "cOn .md",
+            "COM1",
+            "LpT².log",
+            "CONOUT$",
+            "name:stream",
+            "dir\\file",
+            ".den.",
+            "name ",
+        ] {
+            assert!(!windows_component(part), "{part}");
+        }
+        for part in ["com10.md", "console", "den's 文件", "AUXILIARY.txt"] {
+            assert!(windows_component(part), "{part}");
+        }
+        for path in [".den/data", "/absolute", "../doc", "docs//a", "docs/./x"] {
+            assert!(validate_path(path).is_err(), "{path}");
+        }
+        #[cfg(windows)]
+        assert!(validate_path(".DEN/data").is_err());
     }
 }

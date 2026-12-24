@@ -23,6 +23,7 @@ use crate::{
 pub struct Options {
     pub repo: Option<PathBuf>,
     pub staged: bool,
+    pub index_file: Option<PathBuf>,
     pub all: bool,
     pub json: bool,
     pub data_dir: Option<PathBuf>,
@@ -147,7 +148,7 @@ pub async fn run(options: Options) -> Result<Summary> {
     let pool = database::open(&state.join("index.sqlite")).await?;
     let result = async {
         progress.stage("Freezing selected Git sources");
-        let snapshot = Snapshot::capture(&root, options.staged)?;
+        let snapshot = Snapshot::capture_with_index(&root, options.staged, options.index_file)?;
         let store = ModelStore::new(options.data_dir.as_deref())?;
         let reference = select_reference(&store, Some(&root), None)?;
         let pipeline = Pipeline::new(reference.clone(), options.chunk_tokens, options.overlap);
@@ -245,7 +246,7 @@ pub async fn run_with_encoder(
         .context("another den index process is running")?;
     let progress = Progress::new(options.json);
     progress.stage("Freezing selected Git sources");
-    let snapshot = Snapshot::capture(&root, options.staged)?;
+    let snapshot = Snapshot::capture_with_index(&root, options.staged, options.index_file)?;
     let pipeline = Pipeline::new(reference.clone(), options.chunk_tokens, options.overlap);
     let needs_chunking = needs_chunker(&pool, &snapshot, &pipeline, options.all).await?;
     let chunker = if needs_chunking {
@@ -312,6 +313,7 @@ async fn needs_chunker(
 struct Prepared {
     path: String,
     hash: String,
+    allow_crlf: bool,
     kind: &'static str,
     chunks: Vec<Chunk>,
 }
@@ -346,12 +348,12 @@ async fn build(
         .to_owned(),
         ..Summary::default()
     };
-    let rows = sqlx::query("SELECT path, source_hash FROM files")
+    let rows = sqlx::query("SELECT path, source_hash, allow_crlf FROM files")
         .fetch_all(pool)
         .await?;
-    let old: HashMap<String, String> = rows
+    let old: HashMap<String, (String, bool)> = rows
         .into_iter()
-        .map(|r| (r.get("path"), r.get("source_hash")))
+        .map(|r| (r.get("path"), (r.get("source_hash"), r.get("allow_crlf"))))
         .collect();
     let paths: HashSet<_> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
     let deleted: Vec<_> = old
@@ -361,6 +363,7 @@ async fn build(
         .collect();
     summary.deleted = deleted.len();
     let mut prepared = Vec::new();
+    let mut policy_updates = Vec::new();
     let mut pending = BTreeMap::new();
     let mut vectors: HashMap<String, Vec<u8>> = HashMap::new();
     progress.count("Split", snapshot.files.len());
@@ -368,7 +371,13 @@ async fn build(
         progress.stage(file.path.clone());
         let kind = route(&file.path);
         summary.text_files += usize::from(kind == "text");
-        if !force && old.get(&file.path) == Some(&file.hash) {
+        if let Some((_, previous)) = old
+            .get(&file.path)
+            .filter(|(hash, _)| !force && hash == &file.hash)
+        {
+            if *previous != file.allow_crlf {
+                policy_updates.push(file);
+            }
             summary.unchanged += 1;
             progress.0.inc(1);
             continue;
@@ -404,6 +413,7 @@ async fn build(
         prepared.push(Prepared {
             path: file.path.clone(),
             hash: file.hash.clone(),
+            allow_crlf: file.allow_crlf,
             kind,
             chunks,
         });
@@ -434,14 +444,23 @@ async fn build(
             .execute(&mut *tx)
             .await?;
     }
-    for file in prepared {
-        let id = sqlx::query("INSERT INTO files(path,source_hash,splitter) VALUES (?,?,?)")
-            .bind(file.path)
-            .bind(file.hash)
-            .bind(file.kind)
+    for file in policy_updates {
+        sqlx::query("UPDATE files SET allow_crlf=? WHERE path=?")
+            .bind(file.allow_crlf)
+            .bind(&file.path)
             .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
+            .await?;
+    }
+    for file in prepared {
+        let id =
+            sqlx::query("INSERT INTO files(path,source_hash,splitter,allow_crlf) VALUES (?,?,?,?)")
+                .bind(file.path)
+                .bind(file.hash)
+                .bind(file.kind)
+                .bind(file.allow_crlf)
+                .execute(&mut *tx)
+                .await?
+                .last_insert_rowid();
         for chunk in file.chunks {
             let chunk_id = sqlx::query("INSERT INTO chunks(file_id,start_byte,end_byte,start_line,start_column,end_line,end_column,source_hash) VALUES (?,?,?,?,?,?,?,?)")
                 .bind(id).bind(chunk.start_byte as i64).bind(chunk.end_byte as i64)
@@ -510,6 +529,90 @@ mod tests {
         let mut tokenizer = Tokenizer::new(model);
         tokenizer.with_pre_tokenizer(Some(Whitespace));
         Chunker::new(tokenizer, 480, 32).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unchanged_blob_tracks_staged_eol_rules_without_reencoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        git(&root, &["config", "core.autocrlf", "false"]);
+        git(&root, &["config", "core.safecrlf", "false"]);
+        let path = root.join("guide.md");
+        let lf = "# Guide\n\n中文 text.\n";
+        let crlf = lf.replace('\n', "\r\n");
+        let pool = database::open(&root.join(".den/index.sqlite"))
+            .await
+            .unwrap();
+        let config = Pipeline::new(
+            ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap(),
+            480,
+            32,
+        );
+        let chunker = chunker();
+        let progress = Progress::new(true);
+        let calls = Rc::new(Cell::new(0));
+        let mut factory = || Ok(Box::new(Fake(calls.clone())) as Box<dyn Encoder>);
+        let mut query = vec![0.0; 384];
+        query[0] = 1.0;
+        for (staged, rule, auto, matches) in [
+            (false, "text eol=crlf", false, false),
+            (true, "text eol=crlf", false, true),
+            (true, "-text", true, false),
+            (true, "", true, true),
+            (true, "", false, false),
+            (true, "text=auto", false, true),
+            (false, "text=auto", false, false),
+        ] {
+            git(
+                &root,
+                &[
+                    "config",
+                    "core.autocrlf",
+                    if auto { "true" } else { "false" },
+                ],
+            );
+            fs::write(
+                root.join(".gitattributes"),
+                format!("*.md den-knowledge {rule}\n"),
+            )
+            .unwrap();
+            fs::write(&path, lf).unwrap();
+            git(&root, &["add", ".gitattributes", "guide.md"]);
+            let snapshot = Snapshot::capture(&root, staged).unwrap();
+            let settings = BuildConfig {
+                pipeline: &config,
+                chunker: Some(&chunker),
+                force: false,
+            };
+            build(&pool, &root, &snapshot, settings, &progress, &mut factory)
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), 1);
+            let hit = database::nearest(&pool, &query, 1)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(hit.file_hash, hash(lf.as_bytes()));
+            assert!(serde_json::to_value(&hit)
+                .unwrap()
+                .get("allow_crlf")
+                .is_none());
+            fs::write(&path, &crlf).unwrap();
+            let result = database::read_source(&root, &hit);
+            assert_eq!(
+                result.is_ok(),
+                matches,
+                "staged={staged}, {rule}, autocrlf={auto}"
+            );
+            if matches {
+                assert_eq!(result.unwrap(), lf);
+            }
+            fs::write(&path, format!("{crlf}extra")).unwrap();
+            assert!(database::read_source(&root, &hit).is_err());
+        }
+        pool.close().await;
     }
 
     #[tokio::test]

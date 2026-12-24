@@ -52,8 +52,15 @@ den daemon stop
 den install-hook
 ```
 
-An existing non-den hook is left untouched and a script for manual integration
-is printed. The hook indexes staged Git content.
+Run `den install-hook` once per clone. The pre-commit hook indexes the
+staged Git content and blocks the commit if indexing fails. It records
+the absolute path to den. After moving the executable, use
+`den install-hook --force` to update a den-managed hook.
+
+Den follows Git's hooks directory, including `core.hooksPath`. If a
+different hook already exists or the directory is outside the worktree
+and its Git directory, den prints the script for manual integration and
+leaves the existing setup alone.
 
 Versions below `1.0.0` are beta and do not promise forward compatibility.
 
@@ -61,6 +68,14 @@ Versions below `1.0.0` are beta and do not promise forward compatibility.
 
 `den index --staged` reads staged blobs; ordinary `index` reads the working
 copies of tracked files. `--all` forces rebuilding the selected content.
+
+If Git converts CRLF to LF when staging a text file, a CRLF checkout
+can still match that staged index. The file must match the indexed hash
+after the line ending conversion. Other unstaged edits still make the
+file stale. For staged results, JSON text, hashes and byte offsets refer
+to the Git blob. Use `start_line` to jump to the corresponding checkout
+line, since CRLF adds an extra byte per line. Worktree indexes use the
+checkout's original bytes.
 
 ## Reading search results
 
@@ -127,8 +142,11 @@ Set `NO_COLOR` to suppress colors and hyperlinks while keeping the terminal
 layout. Redirecting or piping stdout keeps plain previews with Markdown
 syntax and no terminal escapes. Use `--json` for complete source excerpts.
 
-After upgrading, run `den daemon stop` to pick up the new preview selection
-logic. The next search starts an updated worker. No index rebuild is required.
+After upgrading, run `den daemon stop` in each repository with an older
+worker. The next worker migrates the local index automatically. For an
+existing staged index, run `den index --staged` once to record Git's
+line ending rules, or let the next pre-commit hook do it. Unchanged
+content keeps its vectors.
 
 ## Storage and releases
 
@@ -148,6 +166,16 @@ ZIP with `den.exe`. With Git for Windows installed, run `den index` and
 demand and uses a local named pipe. Run `den daemon start --foreground` for
 diagnostics or `den daemon stop` before replacing the executable.
 
-Windows hook installation is still unavailable. Use `den index` to refresh
-the working tree. If Git stores LF but checks out CRLF, a staged index can
-report stale results because the bytes differ.
+From PowerShell, with the extracted directory on `PATH`, run these commands
+in the clone after adding the tracked documents and `.gitattributes` to Git.
+
+```powershell
+den install-hook
+den index --staged
+den search "what happens during commit" --path 'docs\'
+```
+
+The hook uses the shell bundled with Git for Windows. Both `docs\` and
+`docs/` work as Windows search prefixes. Results use Git's forward slashes.
+Keep the executable in a stable location so Git can launch it from other
+terminals and editors.

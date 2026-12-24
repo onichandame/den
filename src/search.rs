@@ -367,6 +367,7 @@ mod tests {
 
     fn hit(path: &str, source: &str, start: usize, end: usize, distance: f64) -> Candidate {
         Candidate {
+            allow_crlf: false,
             path: path.into(),
             file_hash: crate::source::hash(source.as_bytes()),
             chunk_hash: crate::source::hash(&source.as_bytes()[start..end]),
