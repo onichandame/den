@@ -2,27 +2,20 @@ mod ipc;
 mod preview;
 mod worker;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-#[cfg(feature = "bekko")]
-use den::database;
 use den::{
     models::{select_reference, ModelStore},
     search::Response as SearchResponse,
     source::repository,
 };
-#[cfg(any(feature = "bekko", test))]
-use interprocess::local_socket::tokio::prelude::*;
-#[cfg(all(windows, feature = "bekko"))]
-use interprocess::local_socket::tokio::Stream as LocalSocketStream;
-use ipc::{Client, Endpoint};
+
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -62,13 +55,13 @@ enum Command {
         command: DaemonCommand,
     },
 
-    /// Report local index state and whether it is stale relative to Git.
+    /// Check whether the repository worker responds and report ready or busy.
     Status(StatusArgs),
 }
 
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
-    /// Start the worker; foreground is intended for debugging and supervision.
+    /// Start the repository worker in the background and wait for a response.
     Start {
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -76,6 +69,7 @@ enum DaemonCommand {
         data_dir: Option<PathBuf>,
         #[arg(long)]
         runtime: Option<PathBuf>,
+        /// Run in the foreground for diagnostics or process supervision.
         #[arg(long)]
         foreground: bool,
     },
@@ -84,7 +78,7 @@ enum DaemonCommand {
         #[arg(long)]
         repo: Option<PathBuf>,
     },
-    /// Report whether the worker socket is reachable.
+    /// Check whether the repository worker responds and report ready or busy.
     Status {
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -300,28 +294,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Search(args) => search(args).await?,
         Command::Daemon { command } => daemon(command).await?,
-        Command::Status(args) => daemon_status(args.repo.map(PathBuf::from)).await?,
-    }
-    Ok(())
-}
-
-async fn daemon_status(repo: Option<PathBuf>) -> Result<()> {
-    let root = repository(repo.as_deref())?;
-    let client = Endpoint::new(&root)?
-        .connect()
-        .await?
-        .context("daemon is not running")?;
-    check_ready(client).await?;
-    println!("ready");
-    Ok(())
-}
-
-async fn check_ready(client: Client) -> Result<()> {
-    // Unix status historically probes by connecting and immediately closing.
-    // A Windows pipe client must wait for accept before disconnecting.
-    if cfg!(windows) {
-        let reply: serde_json::Value = exchange(client, &DaemonRequest::control("status")).await?;
-        ensure!(reply["status"] == "ready", "unexpected daemon status");
+        Command::Status(args) => {
+            worker::status(&repository(args.repo.as_deref().map(Path::new))?, args.json).await?
+        }
     }
     Ok(())
 }
@@ -346,7 +321,9 @@ async fn index_via_daemon(args: IndexArgs) -> Result<den::index::Summary> {
         overlap: args.overlap,
     };
     let client = worker::connect(&root, args.data_dir.as_deref(), args.runtime.as_deref()).await?;
-    Ok(exchange::<IndexResponse>(client, &request).await?.summary)
+    Ok(ipc::exchange::<IndexResponse>(client, &request)
+        .await?
+        .summary)
 }
 
 async fn search(args: SearchArgs) -> Result<()> {
@@ -357,10 +334,7 @@ async fn search(args: SearchArgs) -> Result<()> {
         query: &args.query,
         limit: args.limit,
         max_passages: args.max_passages,
-        #[cfg(windows)]
-        path: args.path.as_ref().map(|p| p.replace('\\', "/")),
-        #[cfg(not(windows))]
-        path: args.path.clone(),
+        path: args.path.as_deref().map(den::source::search_prefix),
         // The worker uses this existing field to request complete merged ranges.
         // Formatting (including JSON serialization) stays in the client.
         json: args.json || args.full || args.debug,
@@ -372,34 +346,8 @@ async fn search(args: SearchArgs) -> Result<()> {
         overlap: 32,
     };
     let client = worker::connect(&root, args.data_dir.as_deref(), args.runtime.as_deref()).await?;
-    let response = exchange(client, &request).await?;
+    let response = ipc::exchange(client, &request).await?;
     print_response(&response, &args, started.elapsed(), &root)
-}
-
-#[derive(Deserialize, Serialize)]
-struct DaemonError {
-    error: String,
-}
-
-// Once a write starts the worker may already have committed an index update.
-// Propagate any error to the caller without reconnecting or replaying it.
-async fn exchange<T: serde::de::DeserializeOwned>(
-    mut client: Client,
-    request: &DaemonRequest<'_>,
-) -> Result<T> {
-    let mut encoded = serde_json::to_vec(request)?;
-    encoded.push(b'\n');
-    client.write_all(&encoded).await?;
-    let mut line = String::new();
-    BufReader::new(client).read_line(&mut line).await?;
-    ensure!(
-        line.ends_with('\n'),
-        "daemon closed without a complete response"
-    );
-    if let Ok(e) = serde_json::from_str::<DaemonError>(&line) {
-        anyhow::bail!("{}", e.error);
-    }
-    Ok(serde_json::from_str(&line)?)
 }
 
 async fn daemon(command: DaemonCommand) -> Result<()> {
@@ -411,203 +359,12 @@ async fn daemon(command: DaemonCommand) -> Result<()> {
             foreground,
         } => {
             let root = repository(repo.as_deref())?;
-            if cfg!(windows) && !foreground {
-                return check_ready(
-                    worker::connect(&root, data_dir.as_deref(), runtime.as_deref()).await?,
-                )
-                .await;
-            }
-            daemon_start(root, data_dir, runtime).await
+            worker::start(root, data_dir, runtime, foreground).await
         }
-        DaemonCommand::Stop { repo } => {
-            let root = repository(repo.as_deref())?;
-            let endpoint = Endpoint::new(&root)?;
-            let client = endpoint.connect().await?.context("daemon is not running")?;
-            let reply: serde_json::Value =
-                exchange(client, &DaemonRequest::control("shutdown")).await?;
-            ensure!(
-                reply["status"] == "stopping",
-                "daemon did not acknowledge shutdown"
-            );
-            // Also wait for older Unix daemons which acknowledge before closing.
-            for _ in 0..100 {
-                if endpoint.connect().await?.is_none() {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::bail!("daemon acknowledged shutdown but remained ready")
+        DaemonCommand::Stop { repo } => worker::stop(&repository(repo.as_deref())?).await,
+        DaemonCommand::Status { repo } => {
+            worker::status(&repository(repo.as_deref())?, false).await
         }
-        DaemonCommand::Status { repo } => daemon_status(repo).await,
-    }
-}
-
-#[cfg(not(feature = "bekko"))]
-async fn daemon_start(_: PathBuf, _: Option<PathBuf>, _: Option<PathBuf>) -> Result<()> {
-    anyhow::bail!("starting the daemon requires building den with the bekko feature")
-}
-
-#[cfg(feature = "bekko")]
-async fn daemon_start(
-    root: PathBuf,
-    data_dir: Option<PathBuf>,
-    runtime: Option<PathBuf>,
-) -> Result<()> {
-    let endpoint = Endpoint::new(&root)?;
-    // A manual foreground start can race an automatic start. Only the
-    // lock owner may load a model and reclaim a stale Unix socket.
-    let initializing = worker::startup_lock(&root, "daemon.lock").await?;
-    if let Some(client) = endpoint.connect().await? {
-        return check_ready(client).await;
-    }
-    let store = ModelStore::new(data_dir.as_deref())?;
-    let reference = select_reference(&store, Some(&root), None)?;
-    eprintln!("Preparing pinned model and tokenizer");
-    let files = store.ensure(&reference)?;
-    eprintln!("Preparing ONNX Runtime");
-    let runtime = match runtime {
-        Some(path) => path,
-        None => store.ensure_runtime()?,
-    };
-    ort::init_from(
-        runtime
-            .canonicalize()?
-            .to_str()
-            .context("runtime path is not UTF-8")?,
-    )
-    .with_name("den-daemon")
-    .commit()?;
-    eprintln!("Loading embedding model");
-    let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
-    let pool = database::open(&root.join(".den/index.sqlite")).await?;
-    let listener = endpoint.listen().context("listen for daemon requests")?;
-    // Only initialization requires serialization. Keeping this lock during
-    // normal operation could make an immediate restart race process teardown.
-    drop(initializing);
-    let state = DaemonState {
-        model: std::sync::Arc::new(std::sync::Mutex::new(model)),
-        root,
-        pool,
-        reference: files.reference,
-        tokenizer: files.tokenizer,
-    };
-    let idle = Duration::from_secs(30 * 60);
-    let mut deadline = tokio::time::Instant::now() + idle;
-    while let Ok(accepted) = tokio::time::timeout_at(deadline, listener.accept()).await {
-        let mut stream = accepted?;
-        let mut line = String::new();
-        let mut reader = BufReader::new(&mut stream);
-        let read = reader.read_line(&mut line);
-        // A status probe on Unix closes without sending a request. Keep
-        // malformed or stalled clients from taking down the listener.
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(15), read).await,
-            Ok(Ok(_))
-        ) || !line.ends_with('\n')
-        {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<DaemonRequestOwned>(&line) else {
-            continue;
-        };
-        if request.method == "shutdown" {
-            drop(listener);
-            state.pool.close().await;
-            stream.write_all(b"{\"status\":\"stopping\"}\n").await?;
-            // LocalSocketStream::flush is a no-op. Wait for the actual pipe
-            // send buffer to drain before this process exits.
-            #[cfg(windows)]
-            {
-                let LocalSocketStream::NamedPipe(pipe) = &stream;
-                pipe.inner().flush().await?;
-            }
-            return Ok(());
-        }
-        let mut output = match handle_daemon(request, &state).await {
-            Ok(output) => output,
-            Err(error) => serde_json::to_vec(&DaemonError {
-                error: format!("{error:#}"),
-            })?,
-        };
-        output.push(b'\n');
-        let _ = stream.write_all(&output).await;
-        deadline = tokio::time::Instant::now() + idle;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "bekko")]
-async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Result<Vec<u8>> {
-    if request.method == "status" {
-        return Ok(br#"{"status":"ready"}"#.to_vec());
-    }
-    if request.method == "index" {
-        let options = den::index::Options {
-            repo: Some(state.root.clone()),
-            staged: request.staged,
-            index_file: request.index_file,
-            all: request.all,
-            json: request.json,
-            data_dir: None,
-            runtime: None,
-            threads: usize::from(request.threads),
-            chunk_tokens: usize::from(request.chunk_tokens),
-            overlap: usize::from(request.overlap),
-        };
-        let encoder = Box::new(DaemonEncoder {
-            model: state.model.clone(),
-        });
-        let summary = den::index::run_with_encoder(
-            options,
-            state.root.clone(),
-            state.pool.clone(),
-            state.reference.clone(),
-            state.tokenizer.clone(),
-            encoder,
-        )
-        .await?;
-        return Ok(serde_json::to_vec(&IndexResponse { summary })?);
-    }
-    ensure!(request.method == "search", "unsupported daemon request");
-    let embedding = state.model.lock().unwrap().embed(&request.query)?;
-    let response = den::search::search_with_options(
-        &state.pool,
-        &state.root,
-        request.query,
-        &embedding.vector,
-        den::search::SearchOptions {
-            limit: request.limit,
-            max_passages: request.max_passages,
-            prefix: request.path.as_deref(),
-            preview: !request.json,
-        },
-    )
-    .await?;
-    Ok(serde_json::to_vec(&response)?)
-}
-
-#[cfg(feature = "bekko")]
-struct DaemonState {
-    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
-    root: PathBuf,
-    pool: sqlx::SqlitePool,
-    reference: den::models::ModelRef,
-    tokenizer: PathBuf,
-}
-
-#[cfg(feature = "bekko")]
-struct DaemonEncoder {
-    model: std::sync::Arc<std::sync::Mutex<den::embedding::Bekko>>,
-}
-
-#[cfg(feature = "bekko")]
-impl den::index::Encoder for DaemonEncoder {
-    fn encode(&mut self, text: &str) -> Result<Vec<f32>> {
-        self.model
-            .lock()
-            .unwrap()
-            .embed(text)
-            .map(|result| result.vector)
     }
 }
 
@@ -617,7 +374,7 @@ fn print_response(
     elapsed: Duration,
     root: &Path,
 ) -> Result<()> {
-    use std::io::{ErrorKind, Write};
+    use std::io::Write;
 
     let output = if args.json {
         let mut json = serde_json::to_string_pretty(response)?;
@@ -640,11 +397,7 @@ fn print_response(
         .write_all(output.as_bytes())
         .and_then(|_| stdout.flush())
     {
-        if error.kind() == ErrorKind::BrokenPipe {
-            return Ok(());
-        }
-        #[cfg(windows)]
-        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
+        if preview::output_closed(&error) {
             return Ok(());
         }
         return Err(error.into());
@@ -699,46 +452,6 @@ impl DaemonRequest<'static> {
     }
 }
 
-#[cfg(feature = "bekko")]
-#[derive(Debug, Deserialize)]
-struct DaemonRequestOwned {
-    method: String,
-    query: String,
-    limit: usize,
-    #[serde(default = "default_max_passages")]
-    max_passages: usize,
-    path: Option<String>,
-    json: bool,
-    #[serde(default)]
-    staged: bool,
-    index_file: Option<PathBuf>,
-    #[serde(default)]
-    all: bool,
-    #[serde(default = "default_threads")]
-    threads: u16,
-    #[serde(default = "default_chunk_tokens")]
-    chunk_tokens: u16,
-    #[serde(default = "default_overlap")]
-    overlap: u16,
-}
-
-#[cfg(feature = "bekko")]
-fn default_threads() -> u16 {
-    1
-}
-#[cfg(feature = "bekko")]
-fn default_max_passages() -> usize {
-    3
-}
-#[cfg(feature = "bekko")]
-fn default_chunk_tokens() -> u16 {
-    240
-}
-#[cfg(feature = "bekko")]
-fn default_overlap() -> u16 {
-    32
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 struct IndexResponse {
     summary: den::index::Summary,
@@ -758,7 +471,10 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{exchange, Endpoint};
     use clap::CommandFactory;
+    use interprocess::local_socket::tokio::prelude::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[tokio::test]
     async fn daemon_errors_and_truncated_replies_are_not_replayed() {

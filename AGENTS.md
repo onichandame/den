@@ -43,10 +43,10 @@ The optional Bekko/ONNX prototype is an example executable, not a public
 command. See [docs/BEKKO_EXPERIMENT.md](docs/BEKKO_EXPERIMENT.md) for flags, encoding rules, and measurements.
 Run `cargo test --all-targets --features bekko` when changing this backend.
 
-`den search` uses a per-repository Unix-socket daemon so the embedding model
-and ONNX Runtime stay warm across queries. `search` starts a foreground child
-daemon automatically when no worker is reachable. Use `den daemon start
---foreground` for diagnostics and `den daemon stop` for a graceful shutdown.
+`den search` and `den index` share a per-repository worker over a Unix
+socket or Windows named pipe. Both launch it on demand. `den daemon start`
+starts the worker in the background. Use `den daemon start --foreground`
+for diagnostics or supervision and `den daemon stop` for a graceful shutdown.
 
 ## Document verification
 

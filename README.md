@@ -44,13 +44,28 @@ default chunk limit is 240 tokens.
 
 ## Daemon and hook
 
-`search` and `index` share a per-repository worker which exits after 30 minutes without a request.
+`search` and `index` automatically start a background worker for the
+repository. To warm it up before your first query, run `den daemon start`.
+The worker exits after 30 minutes of inactivity.
 
 ```sh
+den daemon start
 den daemon status
 den daemon stop
 den install-hook
 ```
+
+`den status` and `den daemon status` print `ready` when the worker is idle
+or `busy` while it processes work. Both mean the worker responded and exit
+with code 0. A missing or unresponsive worker gives a nonzero exit code.
+Checking status never starts a worker.
+Use `den status --json` for a machine-readable response such as
+`{"status":"ready"}`.
+
+**Unix upgrade note** — `den daemon start` now returns once the background
+worker responds, just as it does on Windows. In scripts or service managers
+that supervise the process, use `den daemon start --foreground`. Stop an
+existing worker before starting a foreground session for diagnostics.
 
 Run `den install-hook` once per clone. The pre-commit hook indexes the
 staged Git content and blocks the commit if indexing fails. It records

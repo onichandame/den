@@ -16,6 +16,14 @@ pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// Git returns slash-separated paths. On Unix a backslash is a literal.
+pub fn search_prefix(prefix: &str) -> String {
+    #[cfg(windows)]
+    return prefix.replace('\\', "/");
+    #[cfg(unix)]
+    prefix.to_owned()
+}
+
 pub fn repository(path: Option<&Path>) -> Result<PathBuf> {
     let cwd = path
         .map(Path::to_path_buf)

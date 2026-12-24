@@ -11,6 +11,14 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
+pub fn output_closed(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NO_DATA as i32) {
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::BrokenPipe
+}
+
 const INDENT: &str = "     ";
 const ROWS: usize = 4;
 

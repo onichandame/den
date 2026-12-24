@@ -21,14 +21,12 @@ engineering repository `../quantor`.
 ### 2.0 Warm daemon for search
 
 The embedding model and ONNX Runtime are too expensive to initialize for each
-one-off query. The CLI therefore keeps the model warm in a per-repository
-Unix-domain-socket daemon. The daemon owns one SQLite pool and one Bekko model;
-the CLI sends newline-delimited JSON requests and receives newline-delimited
-JSON responses. `den search` connects first and automatically starts a
-foreground child daemon when no socket is reachable. `den daemon start
---foreground`, `den daemon stop`, and `den daemon status` are the explicit
-operator controls. The daemon is a performance boundary only; Git files and
-the SQLite index remain the sources defined below.
+one-off query. A [per-repository daemon](DAEMON.md) owns one SQLite pool
+and one Bekko model. Clients exchange newline-delimited JSON over a Unix
+socket or a Windows named pipe. `den search` and `den index` start the
+worker on demand. `den daemon start` starts it in the background and
+verifies its response. Use `--foreground` for process supervision.
+Git files and the SQLite index retain the roles defined below.
 
 ### 2.1 Git remains authoritative
 

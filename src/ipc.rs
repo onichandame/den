@@ -59,3 +59,48 @@ mod unix {
         }
     }
 }
+
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[derive(Deserialize, Serialize)]
+pub struct DaemonError {
+    pub error: String,
+}
+
+// Once a write starts the worker may already have committed an index update.
+// Propagate any error to the caller without reconnecting or replaying it.
+pub async fn exchange<T: serde::de::DeserializeOwned>(
+    mut client: Client,
+    request: &impl Serialize,
+) -> Result<T> {
+    let mut encoded = serde_json::to_vec(request)?;
+    encoded.push(b'\n');
+    client.write_all(&encoded).await?;
+    let mut line = String::new();
+    BufReader::new(client).read_line(&mut line).await?;
+    ensure!(
+        line.ends_with('\n'),
+        "daemon closed without a complete response"
+    );
+    if let Ok(e) = serde_json::from_str::<DaemonError>(&line) {
+        anyhow::bail!("{}", e.error);
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
+#[cfg(feature = "bekko")]
+pub async fn acknowledge_shutdown(
+    mut stream: interprocess::local_socket::tokio::Stream,
+) -> std::io::Result<()> {
+    stream.write_all(b"{\"status\":\"stopping\"}\n").await?;
+    // LocalSocketStream::flush is a no-op. Drain the actual pipe buffer
+    // before the worker exits so the acknowledgement survives shutdown.
+    #[cfg(windows)]
+    {
+        let interprocess::local_socket::tokio::Stream::NamedPipe(pipe) = &stream;
+        pipe.inner().flush().await?;
+    }
+    Ok(())
+}

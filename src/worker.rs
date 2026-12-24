@@ -1,11 +1,17 @@
 //! Shared startup path for CLI requests. Retry connection establishment only.
 
-use crate::ipc::{Client, Endpoint};
+#[cfg(feature = "bekko")]
+mod server;
+
+use crate::{
+    ipc::{exchange, Client, Endpoint},
+    DaemonRequest,
+};
 use anyhow::{bail, Context, Result};
 use std::{
     fs::{self, File, TryLockError},
     io::{Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -44,7 +50,97 @@ fn isolate_worker_stdio() -> std::io::Result<()> {
     Ok(())
 }
 
-pub async fn startup_lock(root: &Path, name: &str) -> Result<File> {
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Status {
+    Ready,
+    Busy,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Reply {
+    status: Status,
+}
+
+async fn probe(client: Client) -> Result<Reply> {
+    // A full control request is interpreted as a search by old Unix workers.
+    // Omit the query fields so they reject this probe without doing inference.
+    exchange(client, &serde_json::json!({"method":"status"}))
+        .await
+        .context("invalid daemon status response. For an older worker, run `den daemon stop` and restart")
+}
+
+async fn probe_existing(endpoint: &Endpoint) -> Result<Option<Reply>> {
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        match endpoint.connect().await? {
+            Some(client) => probe(client).await.map(Some),
+            None => Ok(None),
+        }
+    })
+    .await
+    .context("daemon status timed out")?
+}
+
+pub async fn status(root: &Path, json: bool) -> Result<()> {
+    let reply = probe_existing(&Endpoint::new(root)?)
+        .await?
+        .context("daemon is not running")?;
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    } else {
+        println!(
+            "{}",
+            match reply.status {
+                Status::Ready => "ready",
+                Status::Busy => "busy",
+            }
+        );
+    }
+    Ok(())
+}
+
+pub async fn start(
+    root: PathBuf,
+    data_dir: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    foreground: bool,
+) -> Result<()> {
+    if foreground {
+        #[cfg(feature = "bekko")]
+        return server::run(root, data_dir, runtime).await;
+        #[cfg(not(feature = "bekko"))]
+        bail!("starting the daemon requires building den with the bekko feature");
+    }
+    if probe_existing(&Endpoint::new(&root)?).await?.is_none() {
+        let client = connect(&root, data_dir.as_deref(), runtime.as_deref()).await?;
+        tokio::time::timeout(PROBE_TIMEOUT, probe(client))
+            .await
+            .context("daemon status timed out")??;
+    }
+    Ok(())
+}
+
+pub async fn stop(root: &Path) -> Result<()> {
+    let endpoint = Endpoint::new(root)?;
+    let client = endpoint.connect().await?.context("daemon is not running")?;
+    let reply: serde_json::Value = exchange(client, &DaemonRequest::control("shutdown")).await?;
+    anyhow::ensure!(
+        reply["status"] == "stopping",
+        "daemon did not acknowledge shutdown"
+    );
+    // Older Unix workers can acknowledge before closing the listener.
+    for _ in 0..100 {
+        if endpoint.connect().await?.is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+    bail!("daemon acknowledged shutdown but remained ready")
+}
+
+async fn startup_lock(root: &Path, name: &str) -> Result<File> {
     let dir = root.join(".den");
     fs::create_dir_all(&dir)?;
     let file = File::options()
@@ -111,18 +207,24 @@ pub async fn connect(
         isolate_worker_stdio().context("disable daemon inheritance of CLI standard streams")?;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    // Inheriting a pipe here can keep a calling program waiting for EOF
-    // until the worker exits. An anonymous file survives only as long as
-    // these processes hold it. Keep interactive Unix startup progress.
-    use std::io::IsTerminal;
-    let mut diagnostics = None;
-    if cfg!(unix) && std::io::stderr().is_terminal() {
-        command.stderr(Stdio::inherit());
-    } else {
-        let file = tempfile::tempfile()?;
-        command.stderr(file.try_clone()?);
-        diagnostics = Some(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and needs no post-fork locks.
+        // The worker must not receive terminal hangups or the client's Ctrl-C.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
+    // Never keep the launcher's terminal or pipes open. Still preserve a
+    // child's early diagnostics until the launching command can report them.
+    let mut diagnostics = tempfile::tempfile()?;
+    command.stderr(diagnostics.try_clone()?);
 
     let deadline = Instant::now() + STARTUP;
     let mut child = command.spawn().context("start den daemon")?;
@@ -132,15 +234,58 @@ pub async fn connect(
         }
         if let Some(status) = child.try_wait()? {
             let mut message = Vec::new();
-            if let Some(mut file) = diagnostics {
-                file.rewind()?;
-                file.take(8192).read_to_end(&mut message)?;
-            }
+            diagnostics.rewind()?;
+            diagnostics.take(8192).read_to_end(&mut message)?;
             bail!("daemon exited before becoming ready ({status}). {}\nRun `den daemon start --foreground` for diagnostics", String::from_utf8_lossy(&message).trim());
         }
         if Instant::now() >= deadline {
             bail!("daemon startup timed out. Run `den daemon start --foreground` for diagnostics");
         }
         tokio::time::sleep(RETRY).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interprocess::local_socket::tokio::prelude::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn probe_requires_a_valid_status_reply_and_never_sends_a_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".den")).unwrap();
+        let endpoint = Endpoint::new(tmp.path()).unwrap();
+        let listener = endpoint.listen().unwrap();
+        for (reply, expected) in [
+            ("{\"status\":\"ready\"}\n", Some(Status::Ready)),
+            ("{\"status\":\"busy\"}\n", Some(Status::Busy)),
+            ("{\"status\":\"stopping\"}\n", None),
+            ("{\"results\":[]}\n", None),
+            ("{\"status\":\"ready\"}", None),
+            // Older workers reject probes with missing query fields by
+            // closing the stream without a response.
+            ("", None),
+        ] {
+            let server = async {
+                let mut stream = listener.accept().await.unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert_eq!(request, "{\"method\":\"status\"}\n");
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(probe_existing(&endpoint), server)
+            })
+            .await
+            .unwrap();
+            match expected {
+                Some(status) => assert_eq!(result.unwrap().unwrap().status, status),
+                None => assert!(result.unwrap_err().to_string().contains("den daemon stop")),
+            }
+        }
     }
 }

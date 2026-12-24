@@ -60,6 +60,53 @@ fn assert_stopped(root: &Path) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_listening_socket_is_not_proof_of_a_running_worker() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    run(root, "git", &["init", "-q"]);
+    fs::create_dir(root.join(".den")).unwrap();
+    let _silent = UnixListener::bind(root.join(".den/daemon.sock")).unwrap();
+    // Leave the clients connected without reading a request or sending a reply.
+    // Run them together so the test takes just one probe timeout.
+    let mut probes = [
+        &["status"][..],
+        &["daemon", "status"],
+        &["daemon", "start"],
+        &["daemon", "start", "--foreground"],
+    ]
+    .map(|args| {
+        command(root, DEN, args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while probes.iter_mut().any(|p| p.try_wait().unwrap().is_none()) {
+        if Instant::now() > deadline {
+            for child in &mut probes {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            panic!("daemon probe did not time out");
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    for child in probes {
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("timed out"),
+            "{out:?}"
+        );
+    }
+}
+
 // Clean up the test worker even if a CLI assertion fails.
 struct Worker<'a>(&'a Path);
 
@@ -335,11 +382,61 @@ fn check_restart(root: &Path, path: &str, source: &str, query: &str, json: &str)
     run(root, DEN, &["daemon", "stop"]);
     assert_stopped(root);
 
-    #[cfg(windows)]
+    // The default start must release the caller's output pipes and leave
+    // exactly one responsive background worker on every platform.
+    run(root, DEN, &["daemon", "start"]);
     {
-        run(root, DEN, &["daemon", "start"]);
-        assert_eq!(run(root, DEN, &["status"]).trim(), "ready");
-        run(root, DEN, &["daemon", "stop"]);
-        assert_stopped(root);
+        // Another caller may connect and stall before sending a request.
+        #[cfg(unix)]
+        let _silent =
+            std::os::unix::net::UnixStream::connect(root.join(".den/daemon.sock")).unwrap();
+        assert_eq!(run(root, DEN, &["daemon", "status"]).trim(), "ready");
     }
+    assert_status_json(root, "ready");
+    check_busy_worker(root);
+    assert_eq!(run(root, DEN, &["status"]).trim(), "ready");
+    assert_eq!(run(root, DEN, &["search", query, "--json"]), json);
+    run(root, DEN, &["daemon", "stop"]);
+    assert_stopped(root);
+}
+
+fn assert_status_json(root: &Path, expected: &str) {
+    let status: serde_json::Value =
+        serde_json::from_str(&run(root, DEN, &["status", "--json"])).unwrap();
+    assert_eq!(status, serde_json::json!({ "status": expected }));
+}
+
+fn check_busy_worker(root: &Path) {
+    // Hold the writer lock until the status request completes. This keeps
+    // indexing in flight even on fast machines without a large test corpus.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let pool = den::database::open(&root.join(".den/index.sqlite"))
+            .await
+            .unwrap();
+        let lock = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut index = command(root, DEN, &["index", "--json"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let status = run(root, DEN, &["status"]);
+            if status.trim() == "busy" {
+                break;
+            }
+            assert!(index.try_wait().unwrap().is_none(), "index exited early");
+            assert!(Instant::now() < deadline, "expected busy, got {status}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        run(root, DEN, &["daemon", "start"]);
+        assert_eq!(run(root, DEN, &["daemon", "status"]).trim(), "busy");
+        assert_status_json(root, "busy");
+        lock.rollback().await.unwrap();
+        assert!(index.wait().unwrap().success());
+        pool.close().await;
+    });
 }
