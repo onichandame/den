@@ -2,36 +2,58 @@
 #![cfg(all(any(unix, windows), feature = "bekko"))]
 
 use std::{
-    fs,
+    fs, io,
     path::Path,
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-fn run(root: &Path, program: &str, args: &[&str]) -> String {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{program} {args:?}: {}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
-}
-
 const DEN: &str = env!("CARGO_BIN_EXE_den");
 
-fn assert_stopped(root: &Path) {
-    let status = Command::new(DEN)
-        .arg("status")
-        .current_dir(root)
-        .output()
+fn command(root: &Path, program: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(root);
+    eprintln!("> {cmd:?}");
+    cmd
+}
+
+fn capture(stream: impl io::Read + Send + 'static) -> mpsc::Receiver<io::Result<String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(io::read_to_string(stream));
+    });
+    rx
+}
+
+fn run(root: &Path, program: &str, args: &[&str]) -> String {
+    // Drain both streams concurrently. Even a cold start may take minutes,
+    // but after the CLI exits its caller must see EOF with the worker alive.
+    let mut child = command(root, program, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    let stdout = capture(child.stdout.take().unwrap());
+    let stderr = capture(child.stderr.take().unwrap());
+    let status = child.wait().unwrap();
+    let read = |name: &str, stream: mpsc::Receiver<io::Result<String>>| {
+        stream
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| {
+                panic!("{program} {args:?} exited ({status}) without {name} EOF: {e}")
+            })
+            .unwrap()
+    };
+    let stderr = read("stderr", stderr);
+    assert!(status.success(), "{program} {args:?}: {status}\n{stderr}");
+    read("stdout", stdout)
+}
+
+fn assert_stopped(root: &Path) {
+    let status = command(root, DEN, &["status"]).output().unwrap();
     assert!(
         !status.status.success(),
         "unexpected running worker at {root:?}"
@@ -43,10 +65,7 @@ struct Worker<'a>(&'a Path);
 
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
-        let _ = Command::new(DEN)
-            .args(["daemon", "stop"])
-            .current_dir(self.0)
-            .output();
+        let _ = command(self.0, DEN, &["daemon", "stop"]).output();
     }
 }
 
@@ -57,11 +76,7 @@ fn invalid_project_reference_reports_the_child_error() {
     run(root, "git", &["init", "-q"]);
     fs::create_dir(root.join(".den")).unwrap();
     fs::write(root.join(".den/model.json"), "invalid").unwrap();
-    let out = Command::new(DEN)
-        .arg("index")
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let out = command(root, DEN, &["index"]).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     assert!(stderr.contains("model"), "{stderr}");
@@ -115,9 +130,7 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
     // Simulate a downstream reader exiting early without racing a real `head` process.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let closed = Command::new(DEN)
-        .args(["search", query, "--debug"])
-        .current_dir(root)
+    let closed = command(root, DEN, &["search", query, "--debug"])
         .stdout(Stdio::from(writer))
         .status()
         .unwrap();
@@ -173,24 +186,16 @@ fn search_formats_use_the_same_indexed_git_snapshot() {
 fn check_restart(root: &Path, path: &str, source: &str, query: &str, json: &str) {
     // Kill our own foreground worker. The next client must recover from an
     // abandoned endpoint without requiring a manual cleanup or a new index.
-    let mut child = Command::new(DEN)
-        .args(["daemon", "start", "--foreground"])
-        .current_dir(root)
+    let mut child = command(root, DEN, &["daemon", "start", "--foreground"])
         .spawn()
         .unwrap();
+    let mut probe = command(root, DEN, &["status"]);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             panic!("foreground worker exited early: {status}");
         }
-        if Command::new(DEN)
-            .arg("status")
-            .current_dir(root)
-            .output()
-            .unwrap()
-            .status
-            .success()
-        {
+        if probe.output().unwrap().status.success() {
             break;
         }
         if Instant::now() >= deadline {
@@ -218,11 +223,7 @@ fn check_restart(root: &Path, path: &str, source: &str, query: &str, json: &str)
     assert_eq!(summary["unchanged"], 1);
     // An indexing error must reach the client without restarting the worker.
     fs::write(root.join(path), b"binary\0data").unwrap();
-    let error = Command::new(DEN)
-        .arg("index")
-        .current_dir(root)
-        .output()
-        .unwrap();
+    let error = command(root, DEN, &["index"]).output().unwrap();
     assert!(!error.status.success());
     let stderr = String::from_utf8_lossy(&error.stderr);
     assert!(stderr.contains("binary content"), "{stderr}");

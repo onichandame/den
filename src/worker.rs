@@ -13,6 +13,37 @@ use std::{
 const RETRY: Duration = Duration::from_millis(50);
 const STARTUP: Duration = Duration::from_secs(600);
 
+#[cfg(windows)]
+fn isolate_worker_stdio() -> std::io::Result<()> {
+    use std::{io, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, ERROR_INVALID_HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+
+    // Command redirects the worker's standard streams but CreateProcessW
+    // also copies *every* inheritable handle. A stray copy of a CLI pipe
+    // writer would delay EOF in the caller until the worker shuts down.
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        // SAFETY: only change the inherit flag on a process standard handle.
+        // Command creates separate inheritable handles at spawn time.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            let error = io::Error::last_os_error();
+            // A launcher may have already closed this standard stream.
+            if error.raw_os_error() != Some(ERROR_INVALID_HANDLE as i32) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn startup_lock(root: &Path, name: &str) -> Result<File> {
     let dir = root.join(".den");
     fs::create_dir_all(&dir)?;
@@ -74,6 +105,7 @@ pub async fn connect(
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        isolate_worker_stdio().context("disable daemon inheritance of CLI standard streams")?;
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     // Inheriting a pipe here can keep a calling program waiting for EOF
