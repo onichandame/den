@@ -8,6 +8,7 @@ use std::{
     path::{Component, Path},
     time::Duration,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use url::Url;
 
 const INDENT: &str = "     ";
@@ -116,13 +117,18 @@ impl Line {
 
 fn body(
     output: &mut String,
-    source: &str,
+    passage: &Passage,
     width: usize,
     markdown: bool,
     matcher: Option<&AhoCorasick>,
 ) {
+    let source = &passage.text;
     let mut lines = if markdown {
-        markdown::lines(source, width)
+        if let Some(prefix) = &passage.table_prefix {
+            markdown::lines(&format!("{prefix}{source}"), width)
+        } else {
+            markdown::lines(source, width)
+        }
     } else {
         Vec::new()
     };
@@ -177,10 +183,14 @@ fn body(
 }
 
 fn location(root: Option<&Path>, path: &str, line: usize) -> String {
+    labeled_location(root, path, &clean(path), line)
+}
+
+fn labeled_location(root: Option<&Path>, path: &str, label: &str, line: usize) -> String {
     let Some(root) = root else {
-        return format!("{}:{line}", clean(path));
+        return format!("{label}:{line}");
     };
-    let label = Style::Path.paint(&clean(path), true);
+    let label = Style::Path.paint(label, true);
     // Link only repository paths. Never use Markdown destinations as terminal commands.
     let label = match Url::from_file_path(root.join(path)) {
         Ok(url)
@@ -209,7 +219,47 @@ fn label<'a>(path: &'a str, title: Option<&'a str>) -> &'a str {
         .unwrap_or(path)
 }
 
-fn compact(response: &Response, width: usize, root: Option<&Path>) -> String {
+/// Keep the top directory and as many trailing components as fit. For a
+/// particularly long filename retain the extension and whole graphemes.
+fn compact_path(path: &str, width: usize) -> String {
+    if measure_text_width(path) <= width {
+        return path.to_owned();
+    }
+    let first = path.split('/').next().unwrap_or_default();
+    let mut suffix = path.rsplit('/').next().unwrap_or_default();
+    let mut size = measure_text_width(suffix) + 2; // …/
+    if size <= width {
+        let keep_first = measure_text_width(first) + 1 + size <= width;
+        if keep_first {
+            size += measure_text_width(first) + 1;
+        }
+        for (slash, _) in path.rmatch_indices('/').skip(1) {
+            let longer = &path[slash + 1..];
+            size += measure_text_width(&longer[..longer.len() - suffix.len()]);
+            if size > width {
+                break;
+            }
+            suffix = longer;
+        }
+        return if keep_first {
+            format!("{first}/…/{suffix}")
+        } else {
+            format!("…/{suffix}")
+        };
+    }
+    let mut used = 1;
+    let mut start = suffix.len();
+    for (offset, grapheme) in suffix.grapheme_indices(true).rev() {
+        used += measure_text_width(grapheme);
+        if used > width {
+            break;
+        }
+        start = offset;
+    }
+    format!("…{}", &suffix[start..])
+}
+
+fn compact(response: &Response, width: usize, tty: bool, root: Option<&Path>) -> String {
     let color = root.is_some();
     let mut rows = Vec::new();
     let mut title_width = 0;
@@ -234,11 +284,23 @@ fn compact(response: &Response, width: usize, root: Option<&Path>) -> String {
     }
     let rank_width = rows.len().to_string().len().max(2);
     let available = width.saturating_sub(rank_width + 5);
-    // Align ordinary rows without forcing one very long path to shrink every title.
+    // Reserve a third for titles when paths are long. Pipes keep full paths.
     let column = title_width.min(available.saturating_sub(path_width).max(available / 3));
     let mut output = String::new();
     for (index, (title, path, line, size)) in rows.into_iter().enumerate() {
-        let room = column.min(available.saturating_sub(size).max(1));
+        let line_width = 1 + line.to_string().len();
+        let room = if tty {
+            column.min(available.saturating_sub(line_width + 1))
+        } else {
+            column.min(available.saturating_sub(size).max(1))
+        };
+        let location = if tty && room + size > available {
+            let budget = available.saturating_sub(room + line_width);
+            let short = compact_path(&clean(path), budget);
+            labeled_location(root, path, &short, line)
+        } else {
+            location(root, path, line)
+        };
         let title = truncate_str(&title, room, "…");
         let padding = room.saturating_sub(measure_text_width(&title));
         writeln!(
@@ -247,7 +309,7 @@ fn compact(response: &Response, width: usize, root: Option<&Path>) -> String {
             Style::Muted.paint(&format!("{:0rank_width$}", index + 1), color),
             Style::Bold.paint(&title, color),
             "",
-            location(root, path, line)
+            location
         )
         .unwrap();
     }
@@ -316,7 +378,7 @@ fn render_with(
     mode: Mode,
 ) -> String {
     if mode == Mode::Compact {
-        return compact(response, width, root);
+        return compact(response, width, tty, root);
     }
     let preview = mode == Mode::Preview;
     let width = width.clamp(16, 120);
@@ -405,7 +467,7 @@ fn render_with(
             }
             body(
                 &mut output,
-                &passage.text,
+                passage,
                 body_width,
                 tty && den::chunking::route(&result.path) == "markdown",
                 matcher.as_ref(),
@@ -460,6 +522,7 @@ mod tests {
                 distance,
             },
             text: text.into(),
+            table_prefix: None,
             document_title: Some("行情与数据".into()),
             section_paths: vec![vec!["行情与数据".into(), "超时排查".into()]],
         }
@@ -489,17 +552,55 @@ mod tests {
             distance: 0.3,
             passages: vec![other],
         });
-        let output = compact(&r, 80, None);
+        let output = compact(&r, 80, true, None);
         assert_eq!(
             output,
             " 01  行情与数据  docs/a.md:17\n 02  b.txt       b.txt:1\n"
         );
-        let narrow = compact(&r, 16, None);
-        assert!(narrow.contains("docs/a.md:17"));
+        let narrow = compact(&r, 16, true, None);
+        assert!(narrow.contains(":17"));
+        assert!(narrow.lines().all(|line| measure_text_width(line) <= 16));
         assert!(narrow.contains('…'));
         assert_eq!(narrow.lines().count(), 2);
         r.results.clear();
-        assert_eq!(compact(&r, 80, None), "No semantic matches.\n");
+        assert_eq!(compact(&r, 80, true, None), "No semantic matches.\n");
+    }
+
+    #[test]
+    fn compact_elides_only_the_visible_path_in_a_terminal() {
+        let path = "model/candidate/model-2026-10-24-0001/parity/account/README.md";
+        let mut hit = passage(0.1, 3, "example");
+        hit.document_title = Some("Account parity".into());
+        let mut r = response(vec![hit]);
+        r.results[0].path = path.into();
+        let short = "model/…/parity/account/README.md";
+        let plain = compact(&r, 60, true, None);
+        assert_eq!(plain, format!(" 01  Account parity  {short}:3\n"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let styled = compact(&r, 60, true, Some(root));
+        assert!(styled.contains(&format!(
+            "\x1b]8;;{}\x1b\\",
+            Url::from_file_path(root.join(path)).unwrap()
+        )));
+        assert!(styled.contains(short));
+        assert!(compact(&r, 60, false, None).contains(&format!("{path}:3")));
+        assert!(compact(&r, 100, true, None).contains(&format!("{path}:3")));
+        for path in [
+            path,
+            "文档/中文很长的目录名/研究/一个很长的文件名.md",
+            "very-long-e\u{301}-name.md",
+        ] {
+            r.results[0].path = path.into();
+            for width in 16..100 {
+                let output = compact(&r, width, true, None);
+                assert!(
+                    measure_text_width(output.trim_end()) <= width,
+                    "{width}: {output}"
+                );
+                assert!(output.ends_with(":3\n"));
+                assert!(!output.contains("…\u{301}"));
+            }
+        }
     }
 
     #[test]
@@ -602,6 +703,21 @@ mod tests {
         assert!(!output.contains("└─"));
         response.results.clear();
         assert!(render(&response, 80, Duration::ZERO).contains("No semantic matches."));
+    }
+
+    #[test]
+    fn table_prefix_formats_only_the_terminal_preview() {
+        let row = "| 币安截面 | [ADR-188](a.md) |";
+        let mut p = passage(0.1, 48, row);
+        p.table_prefix = Some("| 研究 | 复现 |\n| --- | --- |\n".into());
+        let result = response(vec![p]);
+        let output = preview_with(&result, Duration::ZERO, 60, true, None);
+        assert!(output.contains("docs/a.md:48"));
+        assert!(output.contains("研究     │ 复现"), "{output}");
+        assert!(output.contains("币安截面 │ ADR-188"));
+        let pipe = render(&result, 60, Duration::ZERO);
+        assert!(!pipe.contains("复现"));
+        assert!(pipe.contains(row));
     }
 
     #[test]

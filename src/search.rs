@@ -13,6 +13,9 @@ pub struct Passage {
     pub document_title: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub section_paths: Vec<Vec<String>>,
+    /// Markdown layout context, excluded from source coordinates and hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_prefix: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -176,10 +179,12 @@ fn aggregate(
             }
         };
         let file_hash = hits[0].file_hash.clone();
-        let outline = if crate::chunking::route(&path) == "markdown" {
-            crate::markdown::Outline::parse(&source)
-        } else {
+        let outline = if crate::chunking::route(&path) != "markdown" {
             crate::markdown::Outline::default()
+        } else if preview_query.is_some() {
+            crate::markdown::Outline::for_preview(&source)
+        } else {
+            crate::markdown::Outline::parse(&source)
         };
         let mut selected: Vec<Span> = Vec::new();
         for hit in &hits {
@@ -235,6 +240,8 @@ fn aggregate(
                 Passage {
                     document_title: outline.title.clone(),
                     section_paths: outline.paths(candidate.start_byte, candidate.end_byte),
+                    table_prefix: preview_query
+                        .and_then(|_| outline.table_prefix(&source, candidate.start_byte)),
                     candidate,
                     text,
                 }
@@ -420,6 +427,61 @@ mod tests {
             passage.text.lines().next()
         );
         assert!(passage.section_paths[0][1].starts_with("D-003"));
+    }
+
+    #[test]
+    fn heading_and_table_previews_preserve_evidence_and_source_coordinates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "index.md";
+        let heading = "## NDQ 与 BTC 组合研究";
+        let header = "| 类型 | 记录 |\r\n| --- | --- |\r\n";
+        let row = "| 币安截面 | ADR-188 复现 |";
+        let source = format!(
+            "{heading}\r\n\r\n{header}| 旧条目 | ADR-187 |\r\n{row}\r\n\r\n## Other\r\n不要显示"
+        );
+        std::fs::write(dir.path().join(path), &source).unwrap();
+        let run = |end, query| {
+            let start = if end == heading.len() {
+                0
+            } else {
+                source.find(row).unwrap()
+            };
+            let mut candidate = hit(path, &source, start, end, 0.1);
+            candidate.start_line = if start == 0 { 1 } else { 6 };
+            candidate.start_column = 1;
+            aggregate(dir.path(), vec![candidate], 1, 1, None, query)
+        };
+        let query = Some("BTC_ENABLED NDQ_ENABLED");
+        let preview = run(heading.len(), query);
+        let p = &preview.results[0].passages[0];
+        assert!(p.text.starts_with(header));
+        assert!(p.text.contains(row));
+        assert!(!p.text.contains("Other"));
+        assert_eq!(p.candidate.start_line, 3);
+        assert_eq!(p.candidate.start_column, 1);
+        assert_eq!(p.section_paths[0], ["NDQ 与 BTC 组合研究"]);
+        assert_eq!(
+            database::extract_candidate(&source, &p.candidate).unwrap(),
+            p.text
+        );
+        let full = run(heading.len(), None);
+        assert_eq!(full.results[0].passages[0].text, heading);
+
+        let end = source.find(row).unwrap() + row.len();
+        let preview = run(end, query);
+        let p = &preview.results[0].passages[0];
+        assert_eq!(p.text, row);
+        assert_eq!(p.candidate.start_line, 6);
+        assert_eq!(p.candidate.end_column, 1 + row.chars().count());
+        assert_eq!(p.table_prefix.as_deref(), Some(header));
+        assert_eq!(
+            database::extract_candidate(&source, &p.candidate).unwrap(),
+            row
+        );
+        let json = serde_json::to_value(run(end, None)).unwrap();
+        assert!(json["results"][0]["passages"][0]
+            .get("table_prefix")
+            .is_none());
     }
 
     #[test]

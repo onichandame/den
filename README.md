@@ -91,7 +91,11 @@ Choose at most one output flag. Explicit limits override the defaults.
 | `--json` | 10 | 3 | Complete passages in source order with exact text and metadata |
 
 Compact output always shows one location per file, even when requesting
-more passages. Full and debug output show the complete merged passages
+more passages. In a narrow terminal, long paths are shortened with an
+ellipsis to leave room for the title and line number. The terminal link
+and piped output retain the full path.
+
+Full and debug output show the complete merged passages
 in relevance order. They preserve Markdown syntax, indentation and blank
 lines. CRLF line endings become LF, and terminal control characters are
 sanitized. Files with changed hashes are filtered out. Run `den index`
@@ -107,9 +111,13 @@ Markdown titles and section paths come from existing ATX and Setext headings.
 No frontmatter is required. The preview uses the best chunk in each merged
 passage and prefers a section containing words from the query. This only
 affects which lines appear in a preview. Search uses semantic ranking.
+When a chunk contains only a heading, the preview starts at the first
+body line in that section. Empty sections show the heading once.
 
 In a terminal, den formats Markdown lists, quotations, code and simple tables
-within the four-line preview. Long cells may end in an ellipsis. Document
+within the four-line preview. A match partway through a table repeats
+the column headings while keeping the matched row's line number.
+Long cells may end in an ellipsis. Document
 links show their labels. On terminals with OSC 8 support, the cyan file path
 opens the local file. The number beside it gives the source line.
 Yellow marks literal query matches, including adjacent Chinese characters.

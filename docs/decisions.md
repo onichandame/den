@@ -158,3 +158,19 @@ source, whitespace and all covered section paths without the preview's line
 cap. Debug also reports file and passage distances, hashes and exact half-open
 byte and line/column ranges. The client handles presentation. These flags
 require no changes to retrieval, the index or the daemon protocol.
+
+## D-016: Context for short previews
+
+For a heading-only hit, read a bounded excerpt from the same hash-validated
+source after the heading. Stop at the next heading of any level. If there
+is no body, keep just the heading in the title or section path. The location
+and excerpt hash follow the displayed source range.
+
+For a hit inside a Markdown table, the worker can supply the original header
+and the missing start of a row as optional layout context. Only the terminal
+preview uses this context. Keep the hit's location and hash independent of
+the added header. Preserve semantic ranking and the original merged ranges
+for full, debug and JSON output. No reindexing is needed.
+
+In compact terminal output, shorten long paths to keep titles and line
+numbers visible. Use the full path for OSC 8 links and piped output.
