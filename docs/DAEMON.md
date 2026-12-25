@@ -55,7 +55,7 @@ index update can therefore delay shutdown.
 The private status request contains only `{"method":"status"}`. A search
 request includes the query, limits, path filter, chunk settings and optional
 indexing thread limit. Before retrieval the worker enumerates eligible
-working files, checks their hashes and refreshes the local SQLite index.
+working files and refreshes the local SQLite index.
 Each worker processes searches in queue order. A failed refresh leaves
 the prior index intact. The next search checks the worktree again. No
 timer or file watcher runs between requests.
@@ -87,18 +87,54 @@ high-level `run` method. The private `Bekko::run_cpu` wrapper calls
 the lifetime of each returned value. The session uses the default CPU
 provider only. Recheck concurrency guarantees before changing providers.
 
-File order determines index insertion order. When the index needs an update,
-the worker checks the selected paths and their hashes again before opening
-the SQLite write transaction. If they changed, it takes a fresh snapshot
-and retries preparation once within the same request. It reuses vectors
-for matching chunks from the first attempt, then drops that temporary
-state when the request ends. Unchanged searches take just one snapshot.
+File order determines index insertion order. Each request scans the
+selection once. It publishes changed chunks and vectors in one SQLite
+transaction after all inference succeeds. An edit during inference can
+appear on the next request. A failed refresh leaves the prior index intact.
+The worker writes a missing model reference before publishing the index.
+If the SQLite write fails, the verified model reference may remain on disk.
 
-A second mismatch, a Git or file error, or failed inference aborts the
-refresh. A save after validation can appear on the next search. The worker
-writes a missing model reference before publishing the index. If the
-SQLite write fails, the verified model reference may remain on disk, and
-the previous index stays intact.
+## Incremental reads
+
+Each search reconciles Git paths and attributes against SQLite. The
+`files` table records the resolved file identity and whether the path was
+a link, including Git link placeholders. Unix uses device and inode.
+Windows reads the volume serial number, file ID and ChangeTime from one
+handle. A directory swap can leave every document timestamp untouched,
+so the identity must match before reusing the indexed hash. Always read
+links, former links, new paths and files with missing identity or times.
+
+For an unchanged identity, both write and change times must predate
+`index_config.refresh_started_ns` by more than 10 ms, or one second for
+whole-second timestamps. Check uncertain files by hash. A tool that
+conceals both times during an in-place edit can evade this test. Saving
+the file with a fresh timestamp forces a content check.
+
+Persist the scan start time in the same transaction as the index changes.
+An identity-only change updates metadata and preserves chunks, vectors
+and generation. A touch or borderline timestamp can require a follow-up
+read. Advance the cutoff once the timestamps clear the safety margin.
+A clean search with no pending updates skips the write transaction.
+A missing cutoff, a pipeline change or a clock earlier than the stored
+cutoff triggers a full content check. A failed refresh rolls back.
+
+Migration 0003 leaves old identities and the cutoff empty until the first
+search. The worker can reuse the resulting checkpoint after a restart.
+Stop the worker before switching binaries. Version 0.3.0 cannot open
+a database after migration 0003. To downgrade, run `den daemon stop` in
+the worktree and move `.den/index.sqlite` aside together with
+`.den/index.sqlite-wal` and `.den/index.sqlite-shm` if present. Leave
+`.den/model.json` in place. The first search with the older binary will
+rebuild the index from the worktree.
+
+Rank candidate files by distance before loading text. For each file use
+the request's captured bytes first, then the worker's LRU cache keyed by
+content hash, then a deferred worktree read. Only requested bodies enter
+the cache, up to 16 MiB of text and 4,096 entries per worker. Larger
+documents live only for the request. A failed deferred read or a hash
+mismatch puts the path in `stale_paths`. Continue to the next candidate
+and force a full check on the next request. Candidate expansion shares
+both successful reads and failures within the request.
 
 ## Verification
 
@@ -111,9 +147,10 @@ cargo test --locked --release --test search_cli -- --ignored --test-threads=1
 ```
 
 The offline tests change files during encoding, force an SQLite rollback
-and check reuse of matching vectors on retry. The worker tests use temporary
-repositories, including a linked worktree. They check draft discovery,
-partially staged edits, clean branch switches, existing hooks, CRLF byte
+and check deferred reads, cache eviction and next-request reconciliation.
+The worker tests use temporary repositories, including a linked worktree.
+They check draft discovery, parent directory swaps, partially staged
+edits, clean branch switches, existing hooks, CRLF byte
 offsets, `docs/decisions.md` retrieval, all output formats, worker isolation,
 concurrent startup, status during a pending write, recovery and shutdown.
 
@@ -163,6 +200,29 @@ raised RSS from 393 to 694 MiB. Dropping it left RSS at 695 MiB.
 Sharing avoids that allocation. In these trials the shared build used
 about 13 MiB more after indexing than at readiness. RSS stayed stable
 during the idle minute. Longer inputs and other platforms may differ.
+
+### Incremental read measurements
+
+On Linux ARM64, we compared 0.3.0 and the initial single-pass worker
+(before persisting file identities) on identical
+copies of an indexed Git tree. The 370 synthetic files (3,693,316 bytes)
+repeat the eight Markdown documents under `docs/` at 0902477 with unique
+headings. Query `what is the worktree refresh policy` with `--json -n 5`,
+alternating which worker runs first. Count document closes with Linux
+inotify and time the entire CLI invocation. All 43 paired JSON responses
+matched byte for byte, including the first search after startup. Both
+workers read 370 documents on that first search.
+
+| Workload | 0.3.0 reads | New reads | 0.3.0 median | New median |
+| --- | ---: | ---: | ---: | ---: |
+| 30 unchanged searches | 370 | 0 | 36.71 ms | 28.31 ms |
+| 12 searches alternating addition and removal of one paragraph in one file | 740 | 1 | 130.04 ms | 100.71 ms |
+
+The shorter documents from `tests/index_throughput.py` showed little
+change for unchanged queries (11.43 to 11.56 ms). Single edits took
+44.33 and 41.32 ms respectively, using the median of three auto-thread
+trials per build. These local runs measure two specific synthetic corpora.
+Git discovery, metadata checks and inference still run on warm searches.
 
 ### Earlier parallel indexing measurements
 

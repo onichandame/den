@@ -3,7 +3,7 @@ use crate::{
     chunking::{route, Chunk, Chunker},
     database,
     models::ModelRef,
-    source::{hash, Snapshot, SourceFile},
+    source::{hash, unix_ns, Identity, IndexedFiles, Snapshot, SourceFile},
 };
 use anyhow::{ensure, Context, Result};
 use rayon::{prelude::*, ThreadPool};
@@ -66,8 +66,16 @@ impl Drop for RefreshLock {
     }
 }
 
-/// Capture exactly the worktree used for the upcoming search. Only files
-/// with new content need chunking. No cache survives removal from this index.
+/// Retry a failed deferred read with full hash validation on the next search.
+pub async fn invalidate_refresh(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("UPDATE index_config SET refresh_started_ns=NULL WHERE id=1")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Only new content needs chunking. Record the start, so edits during
+/// encoding are visible to the next worker even after a restart.
 pub async fn refresh(
     pool: &SqlitePool,
     root: &Path,
@@ -85,6 +93,7 @@ pub async fn refresh(
     lock.try_lock()
         .context("another index refresh is running")?;
     let _guard = RefreshLock(lock);
+    let started = unix_ns(std::time::SystemTime::now()).context("invalid system clock")?;
 
     let check_pin = || -> Result<bool> {
         let pin = ModelRef::read(root)?;
@@ -101,13 +110,13 @@ pub async fn refresh(
         }
         Ok(())
     };
-    let previous: Option<(String, String, String)> =
-        sqlx::query_as("SELECT fingerprint,config_json,source_kind FROM index_config WHERE id=1")
+    let previous: Option<(String, String, String, Option<i64>)> =
+        sqlx::query_as("SELECT fingerprint,config_json,source_kind,refresh_started_ns FROM index_config WHERE id=1")
             .fetch_optional(pool)
             .await?;
     let prior = previous
         .as_ref()
-        .map(|(_, json, _)| serde_json::from_str::<Pipeline>(json))
+        .map(|(_, json, _, _)| serde_json::from_str::<Pipeline>(json))
         .transpose()?;
     let tokens = options
         .chunk_tokens
@@ -128,69 +137,72 @@ pub async fn refresh(
 
     let pipeline = Pipeline::new(reference.clone(), tokens, overlap);
     let fingerprint = pipeline.fingerprint()?;
-    let force =
-        previous.is_none_or(|(stored, _, kind)| stored != fingerprint || kind != "worktree");
-    let mut make_chunker = Some(make_chunker);
-    let mut chunker = None;
-    let mut retry_vectors = None;
-    loop {
-        let snapshot = Snapshot::capture_with_pool(root, options.workers)?;
-        let mut old: HashMap<String, String> =
-            sqlx::query_as::<_, (String, String)>("SELECT path, source_hash FROM files")
-                .fetch_all(pool)
-                .await?
-                .into_iter()
-                .collect();
-        let mut changed = Vec::new();
-        for (path, file) in &snapshot.files {
-            let prior = old.remove(path);
-            if force || prior.as_ref() != Some(&file.hash) {
-                changed.push((path.as_str(), file));
+    let force = previous
+        .as_ref()
+        .is_none_or(|(stored, _, kind, _)| stored != &fingerprint || kind != "worktree");
+    let cutoff = previous
+        .and_then(|(_, _, _, time)| time)
+        .filter(|&time| !force && time <= started);
+    let mut old: IndexedFiles = sqlx::query_as::<_, (String, String, Option<Vec<u8>>, bool)>(
+        "SELECT path, source_hash, file_identity, is_link FROM files",
+    )
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|(path, hash, id, is_link)| (path, (hash, Identity { id, is_link })))
+    .collect();
+    let snapshot = Snapshot::scan(root, options.workers, cutoff, &old)?;
+    let mut changed = Vec::new();
+    let mut metadata = Vec::new();
+    let mut advance = cutoff.is_none();
+    for (path, file) in &snapshot.files {
+        let prior = old.remove(path);
+        match prior {
+            Some((hash, identity)) if !force && hash == file.hash => {
+                if identity != file.identity {
+                    metadata.push((path.as_str(), &file.identity));
+                }
+                // A touch or a timestamp near the last scan may require
+                // one extra check. Advance only when this makes it reusable.
+                advance |= file.text().is_some()
+                    && !file.identity.is_link
+                    && file.safe_after_ns.is_some_and(|after| after < started);
             }
+            _ => changed.push((path.as_str(), file)),
         }
-        // Paths left in the previous index are deletions (including newly ignored drafts).
-        if !force && changed.is_empty() && old.is_empty() {
-            pin_if_missing()?;
-            return Ok(snapshot);
-        }
-        let prepared = if changed.is_empty() {
-            Vec::new()
-        } else {
-            if let Some(make) = make_chunker.take() {
-                chunker = Some(make(tokens, overlap)?);
-            }
-            split_files(changed, chunker.as_ref().unwrap(), options.workers)?
-        };
-        let retrying = retry_vectors.is_some();
-        let vectors = prepare_vectors(
-            pool,
-            &prepared,
-            force,
-            options.workers,
-            retry_vectors.take().unwrap_or_default(),
-            &encode,
-        )
-        .await?;
-        if !snapshot.is_current(root, options.workers)? {
-            ensure!(
-                !retrying,
-                "source changed during both indexing attempts; previous index retained, retry the search"
-            );
-            // Retry only a verified change, before any write. The pipeline
-            // stays fixed, so exact chunk matches can keep their embeddings.
-            retry_vectors = Some(vectors);
-            continue;
-        }
-        // A failed first pin must never leave a newly committed index behind.
+    }
+    // Paths left in the previous index are deletions (including newly ignored drafts).
+    let content_changed = force || !changed.is_empty() || !old.is_empty();
+    if !content_changed && metadata.is_empty() && !advance {
         pin_if_missing()?;
-        publish(pool, &pipeline, &old, prepared, &vectors).await?;
         return Ok(snapshot);
     }
+    let prepared = if changed.is_empty() {
+        Vec::new()
+    } else {
+        let chunker = make_chunker(tokens, overlap)?;
+        split_files(changed, &chunker, options.workers)?
+    };
+    let vectors = prepare_vectors(pool, &prepared, force, options.workers, encode).await?;
+    // A failed first pin must never leave a newly committed index behind.
+    pin_if_missing()?;
+    publish(
+        pool,
+        content_changed.then_some(&pipeline),
+        &old,
+        prepared,
+        &vectors,
+        metadata,
+        started,
+    )
+    .await?;
+    Ok(snapshot)
 }
 
 struct Prepared<'a> {
     path: &'a str,
-    source: &'a SourceFile,
+    source: &'a str,
+    file: &'a SourceFile,
     chunks: Vec<Chunk>,
 }
 
@@ -202,10 +214,12 @@ fn split_files<'a>(
     workers: Option<&ThreadPool>,
 ) -> Result<Vec<Prepared<'a>>> {
     let split = |(path, file): (&'a str, &'a SourceFile)| {
+        let source = file.text().context("changed file missing text")?;
         Ok(Prepared {
             path,
-            source: file,
-            chunks: chunker.split(path, &file.text)?,
+            source,
+            file,
+            chunks: chunker.split(path, source)?,
         })
     };
     match workers {
@@ -240,20 +254,17 @@ async fn prepare_vectors(
     prepared: &[Prepared<'_>],
     force: bool,
     workers: Option<&ThreadPool>,
-    mut reuse: HashMap<String, Vec<u8>>,
     encode: impl Fn(&str) -> Result<Vec<f32>> + Sync,
 ) -> Result<HashMap<String, Vec<u8>>> {
     let mut pending = BTreeMap::new();
     let mut vectors: HashMap<String, Vec<u8>> = HashMap::new();
     for file in prepared {
-        let source = &file.source.text;
+        let source = file.source;
         for chunk in &file.chunks {
             if vectors.contains_key(&chunk.hash) || pending.contains_key(&chunk.hash) {
                 continue;
             }
-            let existing = if let Some(vector) = reuse.remove(&chunk.hash) {
-                Some(vector)
-            } else if force {
+            let existing = if force {
                 None
             } else {
                 sqlx::query_scalar::<_, Vec<u8>>("SELECT v.embedding FROM chunks c JOIN chunk_vectors v ON v.chunk_id=c.id WHERE c.source_hash=? LIMIT 1")
@@ -269,8 +280,6 @@ async fn prepare_vectors(
             }
         }
     }
-    // Release obsolete chunks from the first attempt before inference.
-    drop(reuse);
     vectors.extend(encode_pending(pending, workers, encode)?);
     Ok(vectors)
 }
@@ -278,12 +287,22 @@ async fn prepare_vectors(
 // Keep all Git and CPU work outside the single SQLite write transaction.
 async fn publish(
     pool: &SqlitePool,
-    pipeline: &Pipeline,
-    old: &HashMap<String, String>,
+    pipeline: Option<&Pipeline>,
+    old: &IndexedFiles,
     prepared: Vec<Prepared<'_>>,
     vectors: &HashMap<String, Vec<u8>>,
+    metadata: Vec<(&str, &Identity)>,
+    started: i64,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
+    for (path, identity) in metadata {
+        sqlx::query("UPDATE files SET file_identity=?, is_link=? WHERE path=?")
+            .bind(&identity.id)
+            .bind(identity.is_link)
+            .bind(path)
+            .execute(&mut *tx)
+            .await?;
+    }
     for path in old
         .keys()
         .map(String::as_str)
@@ -296,15 +315,19 @@ async fn publish(
             .execute(&mut *tx)
             .await?;
     }
-    for file in prepared {
-        let id = sqlx::query("INSERT INTO files(path,source_hash,splitter) VALUES (?,?,?)")
-            .bind(file.path)
-            .bind(&file.source.hash)
-            .bind(route(file.path))
-            .execute(&mut *tx)
-            .await?
-            .last_insert_rowid();
-        for chunk in file.chunks {
+    for entry in prepared {
+        let id = sqlx::query(
+            "INSERT INTO files(path,source_hash,splitter,file_identity,is_link) VALUES (?,?,?,?,?)",
+        )
+        .bind(entry.path)
+        .bind(&entry.file.hash)
+        .bind(route(entry.path))
+        .bind(&entry.file.identity.id)
+        .bind(entry.file.identity.is_link)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+        for chunk in entry.chunks {
             let chunk_id = sqlx::query("INSERT INTO chunks(file_id,start_byte,end_byte,start_line,start_column,end_line,end_column,source_hash) VALUES (?,?,?,?,?,?,?,?)")
                 .bind(id).bind(chunk.start_byte as i64).bind(chunk.end_byte as i64)
                 .bind(chunk.start_line as i64).bind(chunk.start_column as i64).bind(chunk.end_line as i64).bind(chunk.end_column as i64)
@@ -320,9 +343,25 @@ async fn publish(
                 .await?;
         }
     }
-    sqlx::query("INSERT INTO index_config(id,fingerprint,config_json,source_kind,source_revision,generation) VALUES (1,?,?,'worktree',NULL,1)
-        ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,config_json=excluded.config_json,source_kind='worktree',source_revision=NULL,generation=index_config.generation+1")
-        .bind(pipeline.fingerprint()?).bind(serde_json::to_string(pipeline)?).execute(&mut *tx).await?;
+    if let Some(pipeline) = pipeline {
+        sqlx::query(
+            "INSERT INTO index_config(id,fingerprint,config_json,source_kind,source_revision,generation,refresh_started_ns)
+             VALUES (1,?,?,'worktree',NULL,1,?)
+             ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,
+             config_json=excluded.config_json,source_kind='worktree',source_revision=NULL,
+             generation=index_config.generation+1,refresh_started_ns=excluded.refresh_started_ns",
+        )
+        .bind(pipeline.fingerprint()?)
+        .bind(serde_json::to_string(pipeline)?)
+        .bind(started)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query("UPDATE index_config SET refresh_started_ns=? WHERE id=1")
+            .bind(started)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -484,7 +523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_reuses_matching_vectors_across_renames_and_publishes_only_the_final_view() {
+    async fn edits_during_encoding_are_reconciled_on_the_next_search() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         git(&root, &["init", "-q"]);
@@ -517,16 +556,26 @@ mod tests {
                     vector[0] = 1.0;
                 }
                 "shared" => vector[1] = 1.0,
-                "final" => vector[2] = 1.0,
                 _ => panic!("unexpected chunk {text}"),
             }
             Ok(vector)
         })
         .await
         .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(generation(&pool).await, 1);
-        assert_eq!(snapshot.files["a.txt"].text, "final");
+        assert_eq!(snapshot.files["a.txt"].text().unwrap(), "original");
+        assert_eq!(snapshot.files["b.txt"].text().unwrap(), "shared");
+        let snapshot = refresh(&pool, &root, &reference, options, make_chunker, |text| {
+            assert_eq!(text, "final");
+            let mut vector = vec![0.0; 384];
+            vector[2] = 1.0;
+            Ok(vector)
+        })
+        .await
+        .unwrap();
+        assert_eq!(generation(&pool).await, 2);
+        assert_eq!(snapshot.files["a.txt"].text().unwrap(), "final");
         assert!(!snapshot.files.contains_key("b.txt"));
         let mut query = vec![0.0; 384];
         query[2] = 1.0;
@@ -545,12 +594,116 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(snapshot.files["new.txt"].text, "final");
-        assert_eq!(generation(&pool).await, 2);
+        assert_eq!(snapshot.files["new.txt"].text().unwrap(), "final");
+        assert_eq!(generation(&pool).await, 3);
         assert_eq!(
             database::nearest(&pool, &query, 1).await.unwrap()[0].path,
             "new.txt"
         );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn persisted_identity_skips_clean_files_and_updates_atomically_without_reindexing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
+        let path = root.join("a.txt");
+        fs::write(&path, "same").unwrap();
+        let db = root.join(".den/index.sqlite");
+        let pool = database::open(&db).await.unwrap();
+        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let options = RefreshOptions::default();
+        let first = refresh(
+            &pool,
+            &root,
+            &reference,
+            options,
+            |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap),
+            |_| Ok(vec![1.0; 384]),
+        )
+        .await
+        .unwrap();
+        let id = first.files["a.txt"].identity.id.clone().unwrap();
+        let check = async |pool: &SqlitePool| {
+            refresh(
+                pool,
+                &root,
+                &reference,
+                options,
+                |_, _| panic!("unexpected split"),
+                |_| panic!("unexpected embedding"),
+            )
+            .await
+        };
+        let stored = async |pool: &SqlitePool| {
+            sqlx::query_as::<_, (Vec<u8>, i64)>(
+                "SELECT file_identity, refresh_started_ns FROM files CROSS JOIN index_config",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        };
+
+        // A new inode with identical text should change only the identity.
+        let replacement = root.join("replacement");
+        fs::write(&replacement, "same").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let before = stored(&pool).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_time BEFORE UPDATE ON index_config
+            BEGIN SELECT RAISE(ABORT, 'reject time'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(check(&pool)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("reject time"));
+        assert_eq!(stored(&pool).await, before);
+        sqlx::query("DROP TRIGGER reject_time")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let updated = check(&pool).await.unwrap();
+        let after = stored(&pool).await;
+        assert_ne!(id, after.0);
+        assert_eq!(updated.files["a.txt"].identity.id.as_ref(), Some(&after.0));
+        assert_eq!(generation(&pool).await, 1);
+
+        // Settle the clock-tick guard once, then forbid even a cutoff update.
+        let safe_after = updated.files["a.txt"].safe_after_ns.unwrap();
+        let now = unix_ns(std::time::SystemTime::now()).unwrap();
+        if safe_after >= now {
+            tokio::time::sleep(std::time::Duration::from_nanos(
+                (safe_after - now) as u64 + 1,
+            ))
+            .await;
+        }
+        check(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_write BEFORE UPDATE ON index_config
+            BEGIN SELECT RAISE(ABORT, 'unexpected write'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let pool = database::open(&db).await.unwrap();
+        assert!(check(&pool).await.unwrap().files["a.txt"].text().is_none());
+        sqlx::query("DROP TRIGGER no_write")
+            .execute(&pool)
+            .await
+            .unwrap();
+        invalidate_refresh(&pool).await.unwrap();
+        assert_eq!(
+            check(&pool).await.unwrap().files["a.txt"].text(),
+            Some("same")
+        );
+        assert_eq!(generation(&pool).await, 1);
         pool.close().await;
     }
 
@@ -721,34 +874,16 @@ mod tests {
             .await
             .unwrap();
 
-        let edits = AtomicUsize::new(0);
-        let changed = refresh(
-            &pool,
-            &root,
-            &reference,
-            RefreshOptions::default(),
-            make_chunker,
-            |text| {
-                let revision = edits.fetch_add(1, Ordering::Relaxed) + 1;
-                fs::write(&path, format!("revision {revision}"))?;
-                fake(text)
-            },
-        )
-        .await;
-        assert!(changed.unwrap_err().to_string().contains("source changed"));
-        assert_eq!(edits.load(Ordering::Relaxed), 2);
-        assert_eq!(generation(&pool).await, 4);
-        assert_eq!(
-            database::nearest(&pool, &query, 5).await.unwrap()[0].chunk_hash,
-            hits[0].chunk_hash
-        );
         let snapshot = run(None).await.unwrap();
-        assert_eq!(snapshot.files["guide.md"].text, "revision 2");
+        assert_eq!(
+            snapshot.files["guide.md"].text().unwrap(),
+            "new content requiring new vectors\n"
+        );
         assert_eq!(generation(&pool).await, 5);
         let hits = database::nearest(&pool, &query, 5).await.unwrap();
         assert_eq!(
             database::read_candidate(&root, &hits[0]).unwrap(),
-            "revision 2"
+            "new content requiring new vectors"
         );
         fs::remove_file(&path).unwrap();
         run(None).await.unwrap();

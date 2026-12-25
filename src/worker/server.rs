@@ -10,6 +10,7 @@ use den::{
     embedding::Bekko,
     index::{RefreshOptions, MAX_THREADS},
     models::{select_reference, ModelStore},
+    source::DocumentCache,
 };
 use interprocess::local_socket::tokio::{prelude::*, Listener, Stream};
 use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -65,6 +66,7 @@ pub(super) async fn run(
     let state = DaemonState {
         model,
         workers: Mutex::new(None),
+        documents: Arc::default(),
         root,
         pool,
         reference: files.reference,
@@ -75,7 +77,7 @@ pub(super) async fn run(
 async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Result<Vec<u8>> {
     ensure!(request.method == "search", "unsupported daemon request");
     let workers = state.workers(request.threads)?;
-    let snapshot = den::index::refresh(
+    let mut snapshot = den::index::refresh(
         &state.pool,
         &state.root,
         &state.reference,
@@ -92,6 +94,7 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         },
     )
     .await?;
+    snapshot.cache = Some(state.documents.clone());
     let embedding = state.model.embed(&request.query)?;
     let response = den::search::search_with_options(
         &state.pool,
@@ -106,6 +109,9 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         },
     )
     .await?;
+    if !response.stale_paths.is_empty() {
+        den::index::invalidate_refresh(&state.pool).await?;
+    }
     Ok(serde_json::to_vec(&SearchReply {
         refreshed: true,
         response,
@@ -114,6 +120,7 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
 
 struct DaemonState {
     model: Bekko,
+    documents: Arc<Mutex<DocumentCache>>,
     workers: Mutex<Option<Arc<ThreadPool>>>,
     root: PathBuf,
     pool: sqlx::SqlitePool,

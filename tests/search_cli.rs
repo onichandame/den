@@ -448,6 +448,42 @@ fn commit_fixture(root: &Path) {
 
 #[test]
 #[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+fn warm_worker_detects_replaced_ancestor_with_old_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _worker = Worker(root);
+    run(root, "git", &["init", "-q"]);
+    fs::write(root.join(".gitattributes"), "docs/**/*.md den-knowledge\n").unwrap();
+    for (folder, body) in [("docs", "Timeout 20"), ("next", "Timeout 30")] {
+        let parent = root.join(folder).join("deep");
+        fs::create_dir_all(&parent).unwrap();
+        fs::write(parent.join("guide.md"), body).unwrap();
+    }
+    let check = |body: &str| {
+        let json = run(root, DEN, &["search", "timeout", "--json"]);
+        let answer: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(answer["stale_paths"], serde_json::json!([]));
+        let hit = &answer["results"][0]["passages"][0];
+        assert_eq!(hit["path"], "docs/deep/guide.md");
+        assert_eq!(hit["text"], body);
+        assert_eq!(hit["file_hash"], den::source::hash(body.as_bytes()));
+    };
+    check("Timeout 20");
+    check("Timeout 20");
+    for (incoming, outgoing, body, version) in [
+        ("next", "prev", "Timeout 30", 2),
+        ("prev", "next", "Timeout 20", 3),
+    ] {
+        fs::rename(root.join("docs"), root.join(outgoing)).unwrap();
+        fs::rename(root.join(incoming), root.join("docs")).unwrap();
+        check(body);
+        check(body);
+        assert_eq!(generation(root), Some(version));
+    }
+}
+
+#[test]
+#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
 fn running_worker_reconciles_clean_branch_switches() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -544,7 +580,9 @@ fn search_formats_use_the_same_worktree_content() {
     let root = dir.path();
     let path = "docs/decisions.md";
     let source = include_str!("../docs/decisions.md").replace("\r\n", "\n");
-    let query = "Search refreshes this index from saved files before retrieval.";
+    // Include D-018's worktree scope to distinguish it from the refresh
+    // timing described in D-019. Keep the exact saved line break.
+    let query = "Each Git worktree has its own worker and one\nactive index. Search refreshes this index from saved files before retrieval.";
     run(root, "git", &["init", "-q"]);
     run(root, "git", &["config", "core.autocrlf", "false"]);
     let _worker = Worker(root);

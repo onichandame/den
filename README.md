@@ -14,6 +14,20 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
+## Upgrading to 0.3.1
+
+Run `den daemon stop` in each active worktree before replacing the binary.
+The new worker upgrades the local SQLite index automatically. Its first
+search checks every selected document once and reuses compatible vectors.
+Later searches can skip unchanged files even after a worker restart.
+
+**Downgrading to 0.3.0** requires rebuilding the local index. Stop the
+worker first and follow the [database downgrade steps](docs/DAEMON.md#incremental-reads)
+before launching the older binary.
+
+If you are upgrading from a version earlier than 0.3.0, also follow the
+hook removal instructions below.
+
 ## Upgrading to 0.3.0
 
 Versions below 1.0.0 are beta and do not promise forward compatibility.
@@ -98,10 +112,13 @@ If Git reports problems listing paths or reading selection rules, den
 stops the search and retains the previous index. Correct the reported
 problem and search again.
 
-If den detects a save while preparing an update, it checks the worktree
-again and retries the refresh once. If the files keep changing, wait for
-edits to finish and search again. Changes made after the final check can
-appear on the next search.
+Each search checks the Git selection. SQLite stores file identities and
+the refresh cutoff. The worker loads result text on demand and caches
+up to 16 MiB of recently requested text.
+
+Edits during a search can appear on the next request. If a sync tool
+preserves both modification and change times while editing a file in
+place, save that document again with a fresh timestamp before searching.
 
 ## Optional Codex integration
 

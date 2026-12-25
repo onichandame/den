@@ -1,7 +1,9 @@
 # Document maintenance roadmap
 
 **Status** — [D-018](decisions.md#d-018-on-demand-indexing-and-embedding-reuse)
-records the 0.3.0 indexing decision. See the [agent guide](../AGENTS.md)
+records the 0.3.0 indexing decision.
+[D-019](decisions.md#d-019-single-pass-refresh-and-deferred-document-reads)
+covers incremental reads in 0.3.1. See the [agent guide](../AGENTS.md)
 for the CLI. On-demand search is implemented. The [search skill](../skills/den/SKILL.md)
 has an [optional Codex installer](SKILL_PLAN.md#sp3--codex-installation).
 Feedback and usage reporting remain deferred.
@@ -60,29 +62,24 @@ behalf. Local drafts remain local and disappear from the view when removed
 or excluded. If Git cannot enumerate the files or read the rules reliably,
 abort the refresh and report the problem.
 
-For each request, the worker prepares one consistent view before vector
-retrieval.
+Each request keeps the text, hash, line numbers and byte offsets of
+each returned document consistent. Files may be read at different times.
 
-1. Capture the target file list, rules and content versions. Compare them
-   with the last compatible indexed state. A clean Git diff can still follow
-   a branch switch, and a new file has no previous search hit to validate.
-2. Reconcile additions, edits, renames, deletions and rule changes. File
-   metadata can accelerate detection. Validate uncertain content by hash,
-   including same-size edits with preserved timestamps. Skip unchanged
-   files and avoid index writes on an unchanged snapshot.
-3. Split changed files, reuse matching chunk vectors from the compatible
-   active index and encode the remaining inputs. Revalidate the snapshot
-   before opening the SQLite write transaction. If the selected paths or
-   hashes changed, prepare a fresh view once and reuse matching vectors
-   computed during this request. Abort on a second mismatch or a read
-   error. Publish changes atomically.
-4. Retrieve and extract from that same view. Preserve exact hashes, lines
-   and byte offsets. Prioritize concurrent throughput, then single-file
-   latency, then freshness. Keep worktree scans outside the write lock.
-   Edits after validation can appear on the next search. On failure keep
-   the last consistent index intact. Return only validated evidence
-   and disclose incomplete coverage in text and JSON,
-   or fail if no trustworthy view is available. The next request retries.
+1. Compare the current Git selection to the active index on every request.
+   A branch switch can leave a clean Git diff. Read newly selected paths
+   even if their timestamps are old.
+2. Check [file identity and timestamps](DAEMON.md#incremental-reads)
+   to skip unchanged files. Recheck replaced directories, former Git
+   link placeholders and same-size edits with a restored modification
+   time and a newer change time.
+3. Split changed files, reuse compatible vectors and encode the remaining
+   inputs. Publish atomically. Keep worktree scans and encoding outside
+   the SQLite write transaction. A save during encoding can be picked up
+   by the next search. A failed refresh preserves the previous index.
+4. Load result text on demand, reusing captured or cached bodies by hash.
+   Skip stale candidates and disclose incomplete coverage in text and JSON.
+   Preserve the priority of concurrent throughput, then single-file
+   latency, then freshness.
 
 For a partially staged file with a timeout of 10 in HEAD, 20 staged and 30
 on disk, search sees 30. The staged copy remains unchanged.

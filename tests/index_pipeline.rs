@@ -133,8 +133,11 @@ fn snapshot_follows_worktree_rules_and_includes_unignored_drafts() {
     fs::write(root.join(".den/lookup.md"), "internal").unwrap();
     let snapshot = Snapshot::capture(&root).unwrap();
     assert_eq!(snapshot.files.len(), 2);
-    assert_eq!(snapshot.files["one.md"].text, "unstaged changes\r\n");
-    assert_eq!(snapshot.files["草稿 draft.md"].text, "new draft");
+    assert_eq!(
+        snapshot.files["one.md"].text().unwrap(),
+        "unstaged changes\r\n"
+    );
+    assert_eq!(snapshot.files["草稿 draft.md"].text().unwrap(), "new draft");
     snapshot.validate(&root).unwrap();
 
     fs::write(root.join(".gitignore"), "*.md\n").unwrap();
@@ -202,7 +205,7 @@ fn selected_symlinks_follow_worktree_content_under_the_alias_path() {
     for (snapshot, body) in [(&before, "before"), (&after, "edited")] {
         assert_eq!(snapshot.files.len(), 2);
         for path in ["docs/alias.md", "direct.md"] {
-            assert_eq!(snapshot.files[path].text, body);
+            assert_eq!(snapshot.files[path].text().unwrap(), body);
             assert_eq!(snapshot.files[path].hash, hash(body.as_bytes()));
         }
     }
@@ -257,10 +260,10 @@ fn git_symlink_placeholders_resolve_the_on_disk_target() {
     assert!(fs::symlink_metadata(&alias).unwrap().is_file());
     assert_eq!(fs::read_to_string(&alias).unwrap(), "first.txt");
     let snapshot = Snapshot::capture(&root).unwrap();
-    assert_eq!(snapshot.files["alias.md"].text, "first body");
+    assert_eq!(snapshot.files["alias.md"].text().unwrap(), "first body");
     fs::write(&alias, "second.txt").unwrap();
     let snapshot = Snapshot::capture(&root).unwrap();
-    assert_eq!(snapshot.files["alias.md"].text, "second body");
+    assert_eq!(snapshot.files["alias.md"].text().unwrap(), "second body");
     assert_eq!(snapshot.files["alias.md"].hash, hash(b"second body"));
     fs::remove_file(root.join("second.txt")).unwrap();
     assert!(Snapshot::capture(&root).unwrap().files.is_empty());

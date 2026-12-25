@@ -201,3 +201,19 @@ D-010 and D-017. Retain atomic publication and verify that search leaves
 staged blobs untouched. Version 0.3.0 removes `den index` and
 `den install-hook`. See the [upgrade instructions](../README.md#upgrading-to-030)
 and [maintenance roadmap](DOCUMENT_MAINTENANCE.md#on-demand-indexing).
+
+## D-019: Single-pass refresh and deferred document reads
+
+**Accepted for 0.3.1.** Store file identity, link status and a refresh
+start time in SQLite.
+Reconcile Git paths every search, including after a worker restart.
+Reuse a regular file's indexed hash only when its identity matches and
+its write and change times are old enough. A directory swap can preserve
+all document timestamps.
+An edit during encoding may appear on the next request. This replaces
+the pre-publication rescan and retry rule. Retain atomic SQLite publication.
+
+Use each document's captured text, a bounded worker cache or a deferred
+read verified against the indexed hash. Keep source coordinates tied to
+the returned bytes. See [incremental reads](DAEMON.md#incremental-reads)
+for timestamp assumptions and recovery.

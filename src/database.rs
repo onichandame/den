@@ -157,11 +157,16 @@ mod tests {
         let path = dir.path().join("index.sqlite");
         let pool = open(&path).await.unwrap();
         // Restore the v1 schema and migration history before reopening it.
-        sqlx::query("ALTER TABLE files DROP COLUMN allow_crlf")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version=2")
+        sqlx::query(
+            "ALTER TABLE files DROP COLUMN is_link;
+                     ALTER TABLE files DROP COLUMN file_identity;
+                     ALTER TABLE index_config DROP COLUMN refresh_started_ns;
+                     ALTER TABLE files DROP COLUMN allow_crlf",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version>=2")
             .execute(&pool)
             .await
             .unwrap();
@@ -218,7 +223,7 @@ mod tests {
             .fetch_one(&reopened)
             .await
             .unwrap();
-        assert_eq!(migrations, 2);
+        assert_eq!(migrations, 3);
         reopened.close().await;
     }
 }

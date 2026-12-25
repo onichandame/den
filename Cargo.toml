@@ -1,6 +1,6 @@
 [package]
 name = "den"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Local-first semantic search for Git worktrees"
 license = "MIT"
@@ -10,6 +10,7 @@ clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 dirs = "6"
 hf-hub = { version = "=0.4.3", default-features = false, features = ["ureq"] }
+hashlink = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"], optional = true }
@@ -60,6 +61,7 @@ required-features = ["bekko"]
 widestring = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_Security_Authorization",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

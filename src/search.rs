@@ -169,16 +169,24 @@ fn aggregate(
                 .push(candidate);
         }
     }
+    // BTreeMap gives stable path order on ties. Load only the strongest
+    // groups needed to fill the requested number of valid results.
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    for (_, hits) in &mut groups {
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+    }
+    groups.sort_by(|a, b| a.1[0].distance.total_cmp(&b.1[0].distance));
     let mut results = Vec::new();
     let mut stale_paths = Vec::new();
-    for (path, mut hits) in groups {
-        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        // Offsets and hashes refer to the bytes captured for this request.
-        let Some(file) = snapshot.files.get(&path) else {
+    let mut rank_changed = false;
+    for (path, hits) in groups {
+        if results.len() >= limit && !rank_changed {
+            break;
+        }
+        let Some((file_hash, source)) = snapshot.document(&path) else {
             stale_paths.push(path);
             continue;
         };
-        let source = &file.text;
         let outline = if crate::chunking::route(&path) != "markdown" {
             crate::markdown::Outline::default()
         } else if preview_query.is_some() {
@@ -188,7 +196,7 @@ fn aggregate(
         };
         let mut selected: Vec<Span> = Vec::new();
         for hit in &hits {
-            if hit.file_hash != file.hash || database::extract_candidate(source, hit).is_err() {
+            if hit.file_hash != file_hash || database::extract_candidate(source, hit).is_err() {
                 if !stale_paths.contains(&path) {
                     stale_paths.push(path.clone());
                 }
@@ -231,6 +239,9 @@ fn aggregate(
             .map(|s| s.best.distance)
             .min_by(f64::total_cmp)
             .unwrap();
+        // A bad leading chunk can demote a file. In that exceptional case
+        // consider the remaining groups before applying the final cutoff.
+        rank_changed |= distance != hits[0].distance;
         let passages = selected
             .into_iter()
             .map(|span| {
@@ -273,20 +284,13 @@ mod tests {
     use super::*;
 
     fn sources(files: &[(&str, &str)]) -> Snapshot {
-        Snapshot {
-            files: files
-                .iter()
-                .map(|&(path, text)| {
-                    (
-                        path.to_owned(),
-                        crate::source::SourceFile {
-                            text: text.to_owned(),
-                            hash: crate::source::hash(text.as_bytes()),
-                        },
-                    )
-                })
-                .collect(),
+        let mut snapshot = Snapshot::default();
+        for &(path, text) in files {
+            snapshot
+                .files
+                .insert(path.to_owned(), crate::source::SourceFile::from_text(text));
         }
+        snapshot
     }
 
     #[test]
@@ -511,6 +515,27 @@ mod tests {
         assert_eq!(full.text, text);
         assert_eq!(full.candidate.start_line, 1);
         assert_eq!(full.candidate.distance, 0.1);
+    }
+
+    #[test]
+    fn stop_loading_after_enough_valid_groups_in_score_then_path_order() {
+        // Missing paths would be reported stale if we tried to load them.
+        let snapshot = sources(&[("b.md", "valid")]);
+        let response = aggregate(
+            &snapshot,
+            vec![
+                hit("a.md", "worse", 0, 5, 0.8),
+                hit("c.md", "equal", 0, 5, 0.2),
+                hit("b.md", "valid", 0, 5, 0.2),
+                hit("missing.md", "stale", 0, 5, 0.1),
+            ],
+            1,
+            1,
+            None,
+            None,
+        );
+        assert_eq!(response.results[0].path, "b.md");
+        assert_eq!(response.stale_paths, ["missing.md"]);
     }
 
     #[test]

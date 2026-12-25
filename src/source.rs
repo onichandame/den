@@ -1,12 +1,14 @@
-//! Freeze selected Git sources before any tokenization or inference.
+//! Select worktree documents and load their text at most once per request.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
     thread,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -195,6 +197,7 @@ fn internal_path(path: &str) -> bool {
         .any(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".den"))
 }
 
+#[derive(Debug, Default)]
 struct Worktree {
     root: PathBuf,
     eligible: HashSet<PathBuf>,
@@ -274,8 +277,7 @@ impl Worktree {
         ))
     }
 
-    fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
-        validate_path(path)?;
+    fn resolve(&self, path: &str) -> Result<Option<(PathBuf, fs::Metadata)>> {
         let mut full = self.root.join(path);
         // canonicalize follows native links. Git link placeholders need
         // their own bounded traversal because the OS sees regular files.
@@ -290,13 +292,17 @@ impl Worktree {
             };
             // A link can select a file without den-knowledge, but cannot
             // bypass Git's ignore rules or reach internal state.
-            if !self.eligible.contains(target) || !resolved.symlink_metadata()?.is_file() {
+            if !self.eligible.contains(target) {
                 return Ok(None);
             }
-            let bytes = fs::read(&resolved).with_context(|| format!("read {path}"))?;
-            if !self.placeholders.contains(target) {
-                return Ok(Some(bytes));
+            let metadata = resolved.symlink_metadata()?;
+            if !metadata.is_file() {
+                return Ok(None);
             }
+            if !self.placeholders.contains(target) {
+                return Ok(Some((resolved, metadata)));
+            }
+            let bytes = fs::read(&resolved).with_context(|| format!("read {path}"))?;
             let name = std::str::from_utf8(&bytes)
                 .with_context(|| format!("invalid link target: {path}"))?;
             full = resolved.parent().context("missing link parent")?.join(name);
@@ -323,36 +329,195 @@ fn unavailable(error: &std::io::Error) -> bool {
 }
 
 pub(crate) fn read_worktree(root: &Path, path: &str) -> Result<Option<Vec<u8>>> {
-    Worktree::discover(root)?.0.read(path)
+    validate_path(path)?;
+    Worktree::discover(root)?
+        .0
+        .resolve(path)?
+        .map(|(resolved, _)| fs::read(resolved).with_context(|| format!("read {path}")))
+        .transpose()
+}
+
+// File identities distinguish old trees moved into the same paths. A link
+// may become an ordinary draft without the placeholder bytes changing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub id: Option<Vec<u8>>,
+    pub is_link: bool,
+}
+
+pub(crate) type IndexedFiles = HashMap<String, (String, Identity)>;
+
+#[cfg(unix)]
+fn file_info(_: &Path, meta: &fs::Metadata) -> Option<(Vec<u8>, SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.ino() == 0 {
+        return None;
+    }
+    let changed = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+        meta.ctime().try_into().ok()?,
+        meta.ctime_nsec().try_into().ok()?,
+    ))?;
+    let id = [meta.dev().to_le_bytes(), meta.ino().to_le_bytes()].concat();
+    Some((id, changed))
+}
+
+#[cfg(windows)]
+fn file_info(path: &Path, _: &fs::Metadata) -> Option<(Vec<u8>, SystemTime)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES,
+    };
+    let file = fs::File::options()
+        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let mut basic = FILE_BASIC_INFO::default();
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: both calls use the same live handle and the output buffers
+    // match their respective information classes.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+            && GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            ) != 0
+    };
+    if !ok || info.FileId.Identifier == [0; 16] {
+        return None;
+    }
+    let mut id = info.VolumeSerialNumber.to_le_bytes().to_vec();
+    id.extend_from_slice(&info.FileId.Identifier);
+    // Windows counts 100 ns ticks from 1601.
+    let ticks = u64::try_from(basic.ChangeTime)
+        .ok()?
+        .checked_sub(116_444_736_000_000_000)?;
+    let changed = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
+        ticks / 10_000_000,
+        (ticks % 10_000_000) as u32 * 100,
+    ))?;
+    Some((id, changed))
+}
+
+pub(crate) fn unix_ns(time: SystemTime) -> Option<i64> {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+fn safe_after(modified: SystemTime, changed: SystemTime) -> Option<i64> {
+    // Allow for a filesystem clock tick, including coarse timestamps.
+    let bound = |time| {
+        let ns = unix_ns(time)?;
+        let margin = if ns % 1_000_000_000 == 0 {
+            1_000_000_000
+        } else {
+            10_000_000
+        };
+        ns.checked_add(margin)
+    };
+    Some(bound(modified)?.max(bound(changed)?))
 }
 
 #[derive(Debug)]
 pub struct SourceFile {
-    pub text: String,
     pub hash: String,
+    pub(crate) identity: Identity,
+    pub(crate) safe_after_ns: Option<i64>,
+    // A failed lazy read is also final for this request, even if retrieval widens.
+    text: OnceLock<Option<Arc<str>>>,
 }
 
-#[derive(Debug)]
+impl SourceFile {
+    #[cfg(test)]
+    pub(crate) fn from_text(text: &str) -> Self {
+        Self {
+            hash: hash(text.as_bytes()),
+            identity: Identity::default(),
+            safe_after_ns: None,
+            text: OnceLock::from(Some(Arc::from(text))),
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.text.get()?.as_deref()
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct DocumentCache {
+    entries: hashlink::LinkedHashMap<String, Arc<str>>,
+    bytes: usize,
+}
+
+impl DocumentCache {
+    const LIMIT: usize = 16 * 1024 * 1024;
+
+    fn insert(&mut self, hash: &str, text: &Arc<str>) {
+        if text.len() > Self::LIMIT || self.entries.to_back(hash).is_some() {
+            return;
+        }
+        self.bytes += text.len();
+        self.entries.insert(hash.to_owned(), text.clone());
+        while self.bytes > Self::LIMIT || self.entries.len() > 4096 {
+            self.bytes -= self.entries.pop_front().unwrap().1.len();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct Snapshot {
     pub files: BTreeMap<String, SourceFile>,
+    worktree: Worktree,
+    pub cache: Option<Arc<Mutex<DocumentCache>>>,
 }
 
 impl Snapshot {
     pub fn capture(root: &Path) -> Result<Self> {
-        Self::capture_with_pool(root, None)
+        Self::scan(root, None, None, &HashMap::new())
     }
 
-    pub(crate) fn capture_with_pool(root: &Path, pool: Option<&ThreadPool>) -> Result<Self> {
-        Ok(Self {
-            files: Self::scan(root, pool, |file| file)?,
-        })
+    pub(crate) fn document(&self, path: &str) -> Option<(&str, &str)> {
+        let file = self.files.get(path)?;
+        let text = file
+            .text
+            .get_or_init(|| {
+                if let Some(cache) = &self.cache {
+                    if let Some(cached) = cache.lock().unwrap().entries.get(&file.hash) {
+                        return Some(cached.clone());
+                    }
+                }
+                // Re-resolve inside the selected worktree before a deferred read.
+                let (resolved, _) = self.worktree.resolve(path).ok()??;
+                let bytes = fs::read(resolved).ok()?;
+                if hash(&bytes) != file.hash {
+                    return None;
+                }
+                Some(Arc::from(std::str::from_utf8(&bytes).ok()?))
+            })
+            .as_ref()?;
+        if let Some(cache) = &self.cache {
+            cache.lock().unwrap().insert(&file.hash, text);
+        }
+        Some((&file.hash, text))
     }
 
-    fn scan<T: Send>(
+    pub(crate) fn scan(
         root: &Path,
         pool: Option<&ThreadPool>,
-        keep: impl Fn(SourceFile) -> T + Sync,
-    ) -> Result<BTreeMap<String, T>> {
+        cutoff: Option<i64>,
+        indexed: &IndexedFiles,
+    ) -> Result<Self> {
         let (worktree, paths) = Worktree::discover(root)?;
         let attrs = git(
             root,
@@ -375,21 +540,48 @@ impl Snapshot {
                 value == b"set",
                 "{path}: use den-knowledge or -den-knowledge without a value"
             );
+            validate_path(path)?;
             selected.push(path);
         }
 
-        let read = |path: &str| -> Result<Option<T>> {
-            let Some(bytes) = worktree.read(path)? else {
+        let read = |path: &str| -> Result<Option<SourceFile>> {
+            let Some((resolved, meta)) = worktree.resolve(path)? else {
                 return Ok(None);
             };
+            let is_link = resolved != worktree.root.join(path);
+            let (id, safe_after_ns) = match file_info(&resolved, &meta) {
+                Some((id, changed)) => (
+                    Some(id),
+                    meta.modified().ok().and_then(|m| safe_after(m, changed)),
+                ),
+                None => (None, None),
+            };
+            let identity = Identity { id, is_link };
+            if let (Some((digest, prior)), Some(after), Some(since)) =
+                (indexed.get(path), safe_after_ns, cutoff)
+            {
+                if !is_link && prior == &identity && after < since {
+                    return Ok(Some(SourceFile {
+                        hash: digest.clone(),
+                        identity,
+                        safe_after_ns,
+                        text: OnceLock::new(),
+                    }));
+                }
+            }
+            let bytes = fs::read(&resolved).with_context(|| format!("read {path}"))?;
             ensure!(
                 !bytes.contains(&0),
                 "{path}: binary content is not supported"
             );
-            let digest = hash(&bytes);
-            let text = String::from_utf8(bytes)
+            let text = std::str::from_utf8(&bytes)
                 .with_context(|| format!("{path}: content must be UTF-8"))?;
-            Ok(Some(keep(SourceFile { text, hash: digest })))
+            Ok(Some(SourceFile {
+                hash: hash(&bytes),
+                identity,
+                safe_after_ns,
+                text: OnceLock::from(Some(Arc::from(text))),
+            }))
         };
         // Preserve Git's order for diagnostics even when reads complete out of order.
         let results: Vec<_> = match pool {
@@ -410,27 +602,24 @@ impl Snapshot {
             );
             files.insert(path.to_owned(), file);
         }
-        Ok(files)
+        Ok(Self {
+            files,
+            worktree,
+            cache: None,
+        })
     }
 
+    /// Explicit diagnostic for callers. Search never performs this second scan.
     pub fn validate(&self, root: &Path) -> Result<()> {
+        let latest = Self::capture(root)?;
         ensure!(
-            self.is_current(root, None)?,
-            "source changed during indexing; previous index retained, retry the search"
+            self.files
+                .iter()
+                .map(|(path, file)| (path, &file.hash))
+                .eq(latest.files.iter().map(|(path, file)| (path, &file.hash))),
+            "source changed"
         );
         Ok(())
-    }
-
-    /// Only two successful scans can establish a mismatch. Discovery, read
-    /// and validation errors must propagate without a retry.
-    pub(crate) fn is_current(&self, root: &Path, pool: Option<&ThreadPool>) -> Result<bool> {
-        // Retain only the second scan's hashes while the search snapshot is live.
-        let latest = Self::scan(root, pool, |file| file.hash)?;
-        Ok(self
-            .files
-            .iter()
-            .map(|(path, file)| (path, &file.hash))
-            .eq(latest.iter()))
     }
 }
 
@@ -454,32 +643,155 @@ mod tests {
             .build()
             .unwrap();
         let serial = Snapshot::capture(root).unwrap();
-        let parallel = Snapshot::capture_with_pool(root, Some(&pool)).unwrap();
+        let parallel = Snapshot::scan(root, Some(&pool), None, &HashMap::new()).unwrap();
         assert_eq!(parallel.files.len(), 32);
         for (path, file) in &parallel.files {
-            assert_eq!(file.text, serial.files[path].text);
+            assert_eq!(file.text(), serial.files[path].text());
             assert_eq!(file.hash, serial.files[path].hash);
         }
-        assert!(serial.is_current(root, Some(&pool)).unwrap());
+        serial.validate(root).unwrap();
         fs::remove_file(root.join("7.md")).unwrap();
-        assert!(!serial.is_current(root, Some(&pool)).unwrap());
+        assert!(serial.validate(root).is_err());
         for name in ["3.md", "11.md"] {
             fs::write(root.join(name), b"binary\0").unwrap();
         }
         let error = Snapshot::capture(root).unwrap_err().to_string();
+        assert_eq!(serial.validate(root).unwrap_err().to_string(), error);
         assert_eq!(
-            serial
-                .is_current(root, Some(&pool))
+            Snapshot::scan(root, Some(&pool), None, &HashMap::new())
                 .unwrap_err()
                 .to_string(),
             error
         );
-        assert_eq!(
-            Snapshot::capture_with_pool(root, Some(&pool))
-                .unwrap_err()
-                .to_string(),
-            error
+    }
+
+    #[test]
+    fn warm_scan_defers_indexed_text_and_validates_cache_misses_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"], None).unwrap();
+        fs::write(root.join(".gitattributes"), "*.md den-knowledge\n").unwrap();
+        for path in ["cached.md", "other.md", "new.md"] {
+            fs::write(root.join(path), path).unwrap();
+        }
+        let mut cold = Snapshot::capture(root).unwrap();
+        let mut indexed: HashMap<_, _> = cold
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), (file.hash.clone(), file.identity.clone())))
+            .collect();
+        indexed.remove("new.md");
+        let cache = Arc::new(Mutex::new(DocumentCache::default()));
+        cold.cache = Some(cache.clone());
+        cold.document("cached.md").unwrap();
+        let cached = cache.lock().unwrap().entries.front().unwrap().1.clone();
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+
+        // Simulate an old, stable timestamp without sleeping.
+        let mut warm = Snapshot::scan(root, None, Some(i64::MAX), &indexed).unwrap();
+        warm.cache = Some(cache.clone());
+        assert_eq!(warm.files["new.md"].text(), Some("new.md"));
+        assert_eq!(warm.files["cached.md"].text(), None);
+        assert_eq!(warm.files["other.md"].text(), None);
+        let path = root.join("other.md");
+        fs::write(&path, "different").unwrap();
+        assert!(warm.document("other.md").is_none());
+        fs::write(&path, "other.md").unwrap();
+        assert!(warm.document("other.md").is_none());
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        assert!(std::ptr::eq(
+            &*cached,
+            warm.document("cached.md").unwrap().1
+        ));
+
+        let retry = Snapshot::scan(root, None, Some(i64::MAX), &indexed).unwrap();
+        assert_eq!(retry.document("other.md").unwrap().1, "other.md");
+        fs::remove_file(path).unwrap();
+        assert_eq!(retry.document("other.md").unwrap().1, "other.md");
+    }
+
+    #[test]
+    fn ancestor_swap_rereads_only_the_replaced_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"], None).unwrap();
+        fs::write(root.join(".gitattributes"), "docs/**/*.md den-knowledge\n").unwrap();
+        for (folder, text) in [("docs/a", "old"), ("next", "new"), ("docs/b", "keep")] {
+            let parent = root.join(folder).join("deep");
+            fs::create_dir_all(&parent).unwrap();
+            fs::write(parent.join("file.md"), text).unwrap();
+        }
+        let cold = Snapshot::capture(root).unwrap();
+        let indexed = cold
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), (file.hash.clone(), file.identity.clone())))
+            .collect();
+        // File identity still matters when the entire tree predates the cutoff.
+        fs::rename(root.join("docs/a"), root.join("retired")).unwrap();
+        fs::rename(root.join("next"), root.join("docs/a")).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let warm = Snapshot::scan(root, Some(&pool), Some(i64::MAX), &indexed).unwrap();
+        assert_eq!(warm.files["docs/a/deep/file.md"].text(), Some("new"));
+        assert_eq!(warm.files["docs/b/deep/file.md"].text(), None);
+    }
+
+    #[test]
+    fn former_link_placeholder_becomes_a_plain_draft_even_with_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"], None).unwrap();
+        git(root, &["config", "core.symlinks", "false"], None).unwrap();
+        fs::write(root.join(".gitattributes"), "*.md den-knowledge\n").unwrap();
+        fs::write(root.join("first.txt"), "target body").unwrap();
+        fs::write(root.join("alias.md"), "first.txt").unwrap();
+        let oid = git(
+            root,
+            &["hash-object", "-w", "--no-filters", "alias.md"],
+            None,
+        )
+        .unwrap();
+        let entry = format!(
+            "120000,{},alias.md",
+            std::str::from_utf8(&oid).unwrap().trim()
         );
+        git(
+            root,
+            &["update-index", "--add", "--cacheinfo", &entry],
+            None,
+        )
+        .unwrap();
+        let mut cold = Snapshot::capture(root).unwrap();
+        let cache = Arc::new(Mutex::new(DocumentCache::default()));
+        cold.cache = Some(cache.clone());
+        let (digest, text) = cold.document("alias.md").unwrap();
+        assert_eq!(text, "target body");
+        let indexed = HashMap::from([(
+            "alias.md".to_owned(),
+            (digest.to_owned(), cold.files["alias.md"].identity.clone()),
+        )]);
+        git(root, &["rm", "--cached", "alias.md"], None).unwrap();
+        let mut warm = Snapshot::scan(root, None, Some(i64::MAX), &indexed).unwrap();
+        warm.cache = Some(cache);
+        assert_eq!(warm.document("alias.md").unwrap().1, "first.txt");
+    }
+
+    #[test]
+    fn cache_evicts_least_recently_used_text_and_skips_oversized_documents() {
+        let mut cache = DocumentCache::default();
+        let half: Arc<str> = "x".repeat(DocumentCache::LIMIT / 2).into();
+        cache.insert("a", &half);
+        cache.insert("b", &half);
+        cache.insert("a", &half);
+        cache.insert("c", &Arc::from("c"));
+        assert!(cache.entries.contains_key("a"));
+        assert!(!cache.entries.contains_key("b"));
+        cache.insert("large", &"x".repeat(DocumentCache::LIMIT + 1).into());
+        assert_eq!(cache.bytes, half.len() + 1);
+        assert_eq!(cache.entries.len(), 2);
     }
 
     #[test]
