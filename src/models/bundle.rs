@@ -6,6 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Derived from DEFAULT_REVISION by scripts/bekko_quantize.py --block 32.
+const INT4_SHA256: &str = "732ea2a9df3ab53fb3b5b4b334f476ea198188c57c2cebb348c640edbb2af80e";
+
 pub struct Bundle {
     pub directory: PathBuf,
     pub library: &'static str,
@@ -16,7 +19,11 @@ impl Bundle {
     pub fn at(parent: &Path) -> Result<Self> {
         let (asset, _, library) = runtime_asset()?;
         Ok(Self {
-            directory: parent.join(format!("den-assets-{}-{asset}", &DEFAULT_REVISION[..12])),
+            directory: parent.join(format!(
+                "den-assets-{}-int4-32-{}-{asset}",
+                &DEFAULT_REVISION[..12],
+                &INT4_SHA256[..12]
+            )),
             library,
             asset,
         })
@@ -48,10 +55,8 @@ impl Bundle {
     pub fn model(&self) -> Result<ModelFiles> {
         Ok(ModelFiles {
             reference: ModelRef::new(BEKKO.into(), DEFAULT_REVISION.into())?,
-            model: self.verified(
-                "model.onnx",
-                "96d8cc6199e96357b21b2fb12f6d7ffd2d4abc7b182fe94b5468fbd6dc819af7",
-            )?,
+            model: self.verified("model.onnx", INT4_SHA256)?,
+            model_sha256: INT4_SHA256.to_owned(),
             tokenizer: self.verified(
                 "tokenizer.json",
                 "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392",

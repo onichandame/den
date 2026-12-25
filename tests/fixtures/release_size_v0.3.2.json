@@ -1,0 +1,128 @@
+{
+  "linux-aarch64": {
+    "archive": "den-v0.3.2-linux-aarch64.tar.gz",
+    "download_bytes": 127940465,
+    "packed": {
+      "cli": 9701228,
+      "container": 1057,
+      "model": 106045973,
+      "notices": 33860,
+      "runtime": 6692538,
+      "tokenizer": 5465809
+    },
+    "sha256": "2ee602964b93067cf48ca0c0a196eeef07561b9dfa5ec2062f043491d849215f",
+    "unpacked": {
+      "cli": 27534936,
+      "model": 130099079,
+      "notices": 329111,
+      "runtime": 17643256,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 209969824
+  },
+  "linux-x86_64": {
+    "archive": "den-v0.3.2-linux-x86_64.tar.gz",
+    "download_bytes": 128853872,
+    "packed": {
+      "cli": 9666353,
+      "container": 1018,
+      "model": 106044502,
+      "notices": 32919,
+      "runtime": 7644069,
+      "tokenizer": 5465011
+    },
+    "sha256": "cc51956b996c76bec603c4f0597b149150834751804895a73a553c9ca06eec67",
+    "unpacked": {
+      "cli": 28099688,
+      "model": 130099079,
+      "notices": 329111,
+      "runtime": 21042416,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 213933736
+  },
+  "macos-aarch64": {
+    "archive": "den-v0.3.2-macos-aarch64.tar.gz",
+    "download_bytes": 130142033,
+    "packed": {
+      "cli": 9039604,
+      "container": 1101,
+      "model": 106269438,
+      "notices": 34178,
+      "runtime": 9340025,
+      "tokenizer": 5457687
+    },
+    "sha256": "914f8f9b17c4333cfa55cb77a85c4c517c547db83d798570e968d8b8a964e4d7",
+    "unpacked": {
+      "cli": 25205328,
+      "model": 130099079,
+      "notices": 329111,
+      "runtime": 33481272,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 223478232
+  },
+  "macos-x86_64": {
+    "archive": "den-v0.3.2-macos-x86_64.tar.gz",
+    "download_bytes": 131618833,
+    "packed": {
+      "cli": 9265190,
+      "container": 1080,
+      "model": 106269043,
+      "notices": 33860,
+      "runtime": 10592228,
+      "tokenizer": 5457432
+    },
+    "sha256": "5872e761849723e91760101288401a84a2c767b2324d4418904268cbc750de33",
+    "unpacked": {
+      "cli": 25582856,
+      "model": 130099079,
+      "notices": 329111,
+      "runtime": 37411816,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 227786304
+  },
+  "windows-aarch64": {
+    "archive": "den-v0.3.2-windows-aarch64.zip",
+    "download_bytes": 124785612,
+    "packed": {
+      "cli": 8704528,
+      "container": 1390,
+      "model": 105763686,
+      "notices": 49586,
+      "runtime": 4750750,
+      "tokenizer": 5515672
+    },
+    "sha256": "240d2b49a2493ee835b4d8a4795d754b7fa1f2a202ffa38afa9dc79572bbe74a",
+    "unpacked": {
+      "cli": 22288384,
+      "model": 130099079,
+      "notices": 335312,
+      "runtime": 12679728,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 199765945
+  },
+  "windows-x86_64": {
+    "archive": "den-v0.3.2-windows-x86_64.zip",
+    "download_bytes": 125245449,
+    "packed": {
+      "cli": 9066785,
+      "container": 1366,
+      "model": 105763686,
+      "notices": 49586,
+      "runtime": 4848354,
+      "tokenizer": 5515672
+    },
+    "sha256": "1c25e4468b16b70708be2796f177d3f1b050af3f6375e8a81305e9c884e33351",
+    "unpacked": {
+      "cli": 23772672,
+      "model": 130099079,
+      "notices": 335312,
+      "runtime": 12418080,
+      "tokenizer": 34363442
+    },
+    "unpacked_bytes": 200988585
+  }
+}

@@ -14,6 +14,13 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
+## Upgrading to the INT4 bundle
+
+Stop the worker in each active worktree with `den daemon stop` before
+installing the new release. The first search rebuilds the index once
+using the new weights and keeps your project pin and chunk settings.
+Older asset directories can coexist with the new bundle for rollback.
+
 ## Upgrading to 0.3.2
 
 Stop the worker in each active worktree with `den daemon stop`, then
@@ -283,6 +290,9 @@ syntax and no terminal escapes. Use `--json` for complete source excerpts.
 ## Storage and releases
 
 The bundled Bekko revision is `c721113d59a1d91b447450324f51c4b3332c924a`.
+The bundle uses a 4-bit token embedding table with 32 weights per scale.
+The transformer, tokenizer and 384-dimensional output stay unchanged.
+Quantization runs during packaging. Search works offline without Python.
 If your project pins a different revision, run `den model fetch --project-dir .`
 while online to prepare it. Additional models live in the platform user
 data directory (`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux).
@@ -294,7 +304,9 @@ packages for Linux, macOS and Windows when a `vX.Y.Z` tag matches the version
 in `Cargo.toml`. Linux binaries require glibc. Build from source with
 `cargo build --release --locked`. For a standalone source build, run
 `cargo run --release --locked -- model fetch` once to prepare the model
-and runtime before searching.
+and runtime before searching. This uses the original upstream model.
+To test the same INT4 weights as a release, follow the
+[offline packaging steps](docs/MODEL_STORAGE.md#offline-releases).
 
 ### Windows Git integration
 

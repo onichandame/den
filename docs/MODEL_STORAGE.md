@@ -8,8 +8,9 @@ artifact and encoding contract before use.
 ## Offline releases
 
 Every native package includes a `den-assets-*` directory beside the
-executable. Its name identifies the model revision prefix and the native
-runtime package. Keep both together when copying or extracting den.
+executable. Its name includes the source revision prefix, quantization,
+weight digest prefix and native runtime package. Keep both together when
+copying or extracting den.
 Reinstalling the same model and runtime reuses the directory. Updates
 download the complete archive, even when only the CLI changed.
 
@@ -27,10 +28,29 @@ source build without a bundle, `den model fetch` prepares both the default
 model and ONNX Runtime. A release with a matching pin verifies its
 bundle instead.
 
-To stage a native build for an offline machine, run on the target platform
-with a new output directory and network access or a prepared user store.
+The release uses a derived Bekko ONNX model. The
+[converter](../scripts/bekko_quantize.py) verifies the upstream bytes,
+packs the token table as signed INT4 with a scale per 32 weights, and
+replaces its lookup with `GatherBlockQuantized`. The tokenizer and
+transformer layers are unchanged. The release tool verifies the resulting
+92,210,514-byte model against the SHA-256 in [bundle.rs](../src/models/bundle.rs).
+The original HF snapshot stays intact. Standalone source builds and
+other project revisions use the original files in the persistent store.
+
+The project pin identifies the upstream commit. The index fingerprint
+also includes the SHA-256 of the actual ONNX weights. After stopping the old
+worker, the next search re-embeds the worktree if the digest changed or is
+absent in the old index. Switching between the source build and a packaged
+build can therefore trigger another rebuild. The installer leaves older
+asset directories in place so the older binary can still use them.
+
+To stage a native build for an offline machine, use a new output directory
+and Python 3.12 on the build host. Install the packaging dependencies first.
+The staging step can run offline with a prepared user store. Python and
+the source weights are excluded from the release.
 
 ```sh
+python -m pip install --only-binary=:all: -r scripts/quantization-requirements.txt
 cargo build --locked --release --bin den
 cargo run --locked --release --example release_bundle -- target/release/den target/package
 ```
@@ -41,6 +61,9 @@ and [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.0)
 licenses and the runtime's third-party notices. When updating pins, verify
 the upstream files and update the digests in [bundle.rs](../src/models/bundle.rs).
 Keep generated packages and weights outside Git.
+See the [model comparison](EMBEDDING_CANDIDATES.md) for retrieval and size tradeoffs.
+Use the [release size benchmark](RELEASE_SIZE.md) to compare a new archive
+with the published v0.3.2 package for the same platform.
 
 ## Use
 

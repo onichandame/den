@@ -31,6 +31,7 @@ def benchmark(den, threads, root, idle_seconds=0):
     for i in range(370):
         write(i)
     flags = [] if threads == "auto" else ["--threads", threads]
+    launched = time.perf_counter()
     worker = subprocess.Popen([den, "daemon", "start", "--foreground"], cwd=root)
     proc = Path("/proc") / str(worker.pid)
 
@@ -66,6 +67,7 @@ def benchmark(den, threads, root, idle_seconds=0):
             if worker.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("worker failed to start")
             time.sleep(0.05)
+        startup_ms = round((time.perf_counter() - launched) * 1000, 2)
         ready_mib = memory_mib("VmRSS")
         first = search()
         with sqlite3.connect(root / ".den/index.sqlite") as db:
@@ -88,7 +90,8 @@ def benchmark(den, threads, root, idle_seconds=0):
         if worker.poll() is not None:
             raise RuntimeError("worker exited before the idle measurement")
         return dict(
-            threads=threads, initial=first, bulk=bulk, peak_mib=memory_mib("VmHWM"),
+            threads=threads, startup_ms=startup_ms, initial=first, bulk=bulk,
+            peak_mib=memory_mib("VmHWM"),
             ready_mib=ready_mib, after_bulk_mib=after_bulk_mib,
             idle_seconds=idle_seconds, idle_mib=memory_mib("VmRSS"),
             unchanged_ms=statistics.median(clean), edit_ms=statistics.median(edits),

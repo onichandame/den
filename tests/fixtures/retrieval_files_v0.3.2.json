@@ -1,0 +1,69 @@
+{
+  "bundle": {
+    "version": "den 0.3.2",
+    "system": "Linux",
+    "arch": "aarch64",
+    "sha256": {
+      "den": "758ae1e2d885f7e26a1fd60ea4be89cd85a5839523d12dbb78bb06e5c08e8c88",
+      "den-assets-c721113d59a1-onnxruntime-linux-aarch64-1.22.0/libonnxruntime.so.1.22.0": "0afd69a0ae38c5099fd0e8604dda398ac43dee67cd9c6394b5142b19e82528de",
+      "den-assets-c721113d59a1-onnxruntime-linux-aarch64-1.22.0/model.onnx": "96d8cc6199e96357b21b2fb12f6d7ffd2d4abc7b182fe94b5468fbd6dc819af7",
+      "den-assets-c721113d59a1-onnxruntime-linux-aarch64-1.22.0/tokenizer.json": "8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392"
+    }
+  },
+  "meta": {
+    "config": {
+      "model": {
+        "model": "hotchpotch/bekko-embedding-v1-a8m",
+        "revision": "c721113d59a1d91b447450324f51c4b3332c924a"
+      },
+      "dimensions": 384,
+      "chunk_tokens": 240,
+      "overlap": 32,
+      "contract": "raw-v1;mean-mask-l2;text-splitter-0.33.0;tokenizers-0.23.2;routes-v1-ignore-0.4.33;tree-sitter-0.27.1;grammars-rust-0.24.2-python-0.25.0-js-0.25.0-ts-0.23.2-go-0.25.0-bash-0.25.1"
+    },
+    "flags": [
+      "--json",
+      "-n",
+      "10",
+      "--max-passages",
+      "1",
+      "--chunk-tokens",
+      "240",
+      "--overlap",
+      "32"
+    ],
+    "files": 8,
+    "chunks": 119,
+    "boundaries": "f49e30ac119b188dace60d3ead90dffac234bb759491ddf6066d280a850963d8"
+  },
+  "revision": "b679f1f3996a55479fed086389fec7661498528c",
+  "spans": "eecb46e8b031b0765383b18dff6dc73e258228b85ecdb3cd73b8817fdd196dcf",
+  "judgments": "bf354730600dfdee51152ab7a6bc3a04a0e471dcd77f4def60668ce5fdc19fba",
+  "rankings": {
+    "offline/zh": [["docs/MODEL_STORAGE.md", 306, 1429], ["docs/decisions.md", 11161, 11769], ["AGENTS.md", 631, 2194], ["docs/SKILL_PLAN.md", 1392, 2192], ["docs/BEKKO_EXPERIMENT.md", 25, 635], ["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["docs/DAEMON.md", 12505, 12890], ["docs/HANDOFF.md", 4993, 5649]],
+    "offline/en": [["docs/SKILL_PLAN.md", 1392, 2192], ["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["AGENTS.md", 631, 2194], ["docs/MODEL_STORAGE.md", 1431, 2174], ["docs/DAEMON.md", 0, 687], ["docs/decisions.md", 9378, 10002], ["docs/HANDOFF.md", 4993, 5649], ["docs/BEKKO_EXPERIMENT.md", 788, 1416]],
+    "pin/mixed": [["docs/decisions.md", 2976, 3652], ["docs/MODEL_STORAGE.md", 3737, 4115], ["docs/DOCUMENT_MAINTENANCE.md", 5472, 6216], ["docs/SKILL_PLAN.md", 4121, 6001], ["AGENTS.md", 3178, 3469], ["docs/DAEMON.md", 7584, 8438], ["docs/HANDOFF.md", 11602, 12465], ["docs/BEKKO_EXPERIMENT.md", 25, 635]],
+    "pin/en": [["docs/MODEL_STORAGE.md", 2176, 2789], ["docs/decisions.md", 2976, 3652], ["docs/BEKKO_EXPERIMENT.md", 788, 1416], ["docs/DOCUMENT_MAINTENANCE.md", 5472, 6216], ["docs/SKILL_PLAN.md", 6003, 6478], ["AGENTS.md", 631, 2194], ["docs/DAEMON.md", 4359, 5145], ["docs/HANDOFF.md", 6224, 6844]],
+    "size/zh": [["docs/BEKKO_EXPERIMENT.md", 637, 786], ["docs/MODEL_STORAGE.md", 0, 304], ["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["docs/DAEMON.md", 12892, 13644], ["docs/SKILL_PLAN.md", 3770, 4119], ["docs/decisions.md", 1923, 2974], ["docs/HANDOFF.md", 5651, 6222], ["AGENTS.md", 631, 2194]],
+    "size/en": [["docs/BEKKO_EXPERIMENT.md", 637, 786], ["docs/MODEL_STORAGE.md", 0, 304], ["docs/DAEMON.md", 12892, 13644], ["docs/decisions.md", 2976, 3652], ["docs/SKILL_PLAN.md", 6003, 6478], ["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["AGENTS.md", 631, 2194], ["docs/HANDOFF.md", 5651, 6222]],
+    "move/zh": [["docs/MODEL_STORAGE.md", 306, 1429], ["docs/SKILL_PLAN.md", 1392, 2192], ["docs/HANDOFF.md", 0, 367], ["docs/decisions.md", 8922, 9376], ["docs/DOCUMENT_MAINTENANCE.md", 4807, 5470], ["docs/BEKKO_EXPERIMENT.md", 1418, 1714], ["docs/DAEMON.md", 4359, 5145], ["AGENTS.md", 3178, 3469]],
+    "store/mixed": [["docs/MODEL_STORAGE.md", 2791, 3735], ["docs/BEKKO_EXPERIMENT.md", 788, 1416], ["docs/decisions.md", 2976, 3652], ["AGENTS.md", 631, 2194], ["docs/DAEMON.md", 4359, 5145], ["docs/HANDOFF.md", 5651, 6222], ["docs/DOCUMENT_MAINTENANCE.md", 2686, 3701], ["docs/SKILL_PLAN.md", 4121, 6001]],
+    "staging/zh": [["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["docs/DAEMON.md", 5147, 6004], ["AGENTS.md", 2196, 3176], ["docs/decisions.md", 10366, 11159], ["docs/HANDOFF.md", 369, 1115], ["docs/MODEL_STORAGE.md", 3737, 4115], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/BEKKO_EXPERIMENT.md", 788, 1416]],
+    "staging/en": [["docs/DOCUMENT_MAINTENANCE.md", 4807, 5470], ["docs/HANDOFF.md", 7497, 8496], ["docs/DAEMON.md", 5147, 6004], ["AGENTS.md", 2196, 3176], ["docs/decisions.md", 8922, 9376], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/BEKKO_EXPERIMENT.md", 3527, 4110], ["docs/MODEL_STORAGE.md", 3737, 4115]],
+    "draft/zh": [["docs/SKILL_PLAN.md", 2193, 2936], ["docs/DOCUMENT_MAINTENANCE.md", 6272, 7214], ["docs/HANDOFF.md", 6846, 7495], ["docs/decisions.md", 5095, 5620], ["docs/DAEMON.md", 11540, 12169], ["AGENTS.md", 2196, 3176], ["docs/BEKKO_EXPERIMENT.md", 4112, 4916], ["docs/MODEL_STORAGE.md", 3737, 4115]],
+    "metadata/zh": [["docs/HANDOFF.md", 8498, 9397], ["docs/SKILL_PLAN.md", 2937, 3768], ["docs/decisions.md", 9378, 10002], ["AGENTS.md", 2196, 3176], ["docs/DOCUMENT_MAINTENANCE.md", 3845, 4805], ["docs/DAEMON.md", 5147, 6004], ["docs/BEKKO_EXPERIMENT.md", 1716, 2497], ["docs/MODEL_STORAGE.md", 2791, 3735]],
+    "metadata/en": [["docs/HANDOFF.md", 2015, 2435], ["docs/DOCUMENT_MAINTENANCE.md", 1918, 2684], ["AGENTS.md", 2196, 3176], ["docs/decisions.md", 0, 880], ["docs/DAEMON.md", 5147, 6004], ["docs/SKILL_PLAN.md", 2937, 3768], ["docs/BEKKO_EXPERIMENT.md", 1418, 1714], ["docs/MODEL_STORAGE.md", 0, 304]],
+    "judgment/zh": [["docs/HANDOFF.md", 8498, 9397], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/BEKKO_EXPERIMENT.md", 3527, 4110], ["docs/DOCUMENT_MAINTENANCE.md", 8443, 8879], ["docs/decisions.md", 0, 880], ["docs/DAEMON.md", 7028, 7582], ["docs/MODEL_STORAGE.md", 3737, 4115], ["AGENTS.md", 2196, 3176]],
+    "open/en": [["docs/SKILL_PLAN.md", 12275, 12884], ["docs/DOCUMENT_MAINTENANCE.md", 2686, 3701], ["docs/decisions.md", 1923, 2974], ["docs/HANDOFF.md", 2015, 2435], ["docs/DAEMON.md", 7028, 7582], ["AGENTS.md", 631, 2194], ["docs/MODEL_STORAGE.md", 2176, 2789], ["docs/BEKKO_EXPERIMENT.md", 637, 786]],
+    "config/en": [["docs/decisions.md", 882, 1921], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/MODEL_STORAGE.md", 306, 1429], ["docs/BEKKO_EXPERIMENT.md", 4918, 5621], ["AGENTS.md", 631, 2194], ["docs/DOCUMENT_MAINTENANCE.md", 1190, 1916], ["docs/HANDOFF.md", 8498, 9397], ["docs/DAEMON.md", 689, 1293]],
+    "status/mixed": [["docs/HANDOFF.md", 7497, 8496], ["docs/decisions.md", 10004, 10364], ["docs/DAEMON.md", 1295, 2347], ["AGENTS.md", 0, 629], ["docs/DOCUMENT_MAINTENANCE.md", 1190, 1916], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/MODEL_STORAGE.md", 306, 1429], ["docs/BEKKO_EXPERIMENT.md", 4112, 4916]],
+    "idle/zh": [["docs/DAEMON.md", 2349, 3363], ["docs/DOCUMENT_MAINTENANCE.md", 10661, 11288], ["docs/MODEL_STORAGE.md", 3737, 4115], ["docs/SKILL_PLAN.md", 14220, 15149], ["docs/HANDOFF.md", 9399, 10464], ["AGENTS.md", 631, 2194], ["docs/BEKKO_EXPERIMENT.md", 3527, 4110], ["docs/decisions.md", 10366, 11159]],
+    "downgrade/en": [["docs/decisions.md", 10004, 10364], ["docs/DOCUMENT_MAINTENANCE.md", 5472, 6216], ["docs/DAEMON.md", 6006, 7026], ["docs/SKILL_PLAN.md", 1392, 2192], ["docs/MODEL_STORAGE.md", 306, 1429], ["docs/BEKKO_EXPERIMENT.md", 4918, 5621], ["AGENTS.md", 3178, 3469], ["docs/HANDOFF.md", 0, 367]],
+    "checksum/mixed": [["docs/BEKKO_EXPERIMENT.md", 25, 635], ["docs/SKILL_PLAN.md", 11327, 12273], ["docs/HANDOFF.md", 6224, 6844], ["docs/DOCUMENT_MAINTENANCE.md", 7565, 8441], ["docs/DAEMON.md", 8440, 8847], ["docs/MODEL_STORAGE.md", 3737, 4115], ["docs/decisions.md", 5622, 6572], ["AGENTS.md", 3178, 3469]],
+    "preview/mixed": [["docs/decisions.md", 8100, 8920], ["docs/DAEMON.md", 7028, 7582], ["docs/SKILL_PLAN.md", 4121, 6001], ["docs/DOCUMENT_MAINTENANCE.md", 6272, 7214], ["docs/BEKKO_EXPERIMENT.md", 637, 786], ["docs/MODEL_STORAGE.md", 0, 304], ["docs/HANDOFF.md", 10739, 11600], ["AGENTS.md", 631, 2194]],
+    "pooling/en": [["docs/HANDOFF.md", 4993, 5649], ["docs/DOCUMENT_MAINTENANCE.md", 7565, 8441], ["docs/DAEMON.md", 8440, 8847], ["docs/BEKKO_EXPERIMENT.md", 1716, 2497], ["AGENTS.md", 631, 2194], ["docs/decisions.md", 4377, 5093], ["docs/SKILL_PLAN.md", 10424, 10704], ["docs/MODEL_STORAGE.md", 2176, 2789]],
+    "codex/mixed": [["docs/SKILL_PLAN.md", 11327, 12273], ["AGENTS.md", 631, 2194], ["docs/decisions.md", 10004, 10364], ["docs/DOCUMENT_MAINTENANCE.md", 5472, 6216], ["docs/HANDOFF.md", 10739, 11600], ["docs/MODEL_STORAGE.md", 3737, 4115], ["docs/BEKKO_EXPERIMENT.md", 3527, 4110], ["docs/DAEMON.md", 6006, 7026]],
+    "memory/zh": [["docs/DAEMON.md", 12892, 13644], ["docs/BEKKO_EXPERIMENT.md", 3527, 4110], ["docs/SKILL_PLAN.md", 6909, 7987], ["docs/MODEL_STORAGE.md", 306, 1429], ["docs/DOCUMENT_MAINTENANCE.md", 4807, 5470], ["docs/HANDOFF.md", 4240, 4991], ["docs/decisions.md", 2976, 3652], ["AGENTS.md", 631, 2194]],
+    "parallel/en": [["docs/DAEMON.md", 3365, 4357], ["docs/BEKKO_EXPERIMENT.md", 3167, 3525], ["docs/SKILL_PLAN.md", 10424, 10704], ["docs/HANDOFF.md", 3252, 4238], ["docs/DOCUMENT_MAINTENANCE.md", 1918, 2684], ["AGENTS.md", 2196, 3176], ["docs/decisions.md", 9378, 10002], ["docs/MODEL_STORAGE.md", 2791, 3735]]
+  }
+}

@@ -1,0 +1,128 @@
+[
+  {
+    "id": "offline",
+    "queries": {"zh": "新机器装完正式版，第一次搜索还需要联网下载模型吗？", "en": "Can a fresh release installation search without downloading anything at first use?"},
+    "evidence": [["docs/decisions.md:223-228", "docs/MODEL_STORAGE.md:16-19", "docs/MODEL_STORAGE.md:23-24"]],
+    "context": ["docs/SKILL_PLAN.md:181-182", "docs/SKILL_PLAN.md:34-35", "docs/HANDOFF.md:132-133", "docs/DAEMON.md:9-10"]
+  },
+  {
+    "id": "pin",
+    "queries": {"mixed": "项目 pin 的 revision 和离线包里的不一样，怎么提前准备？", "en": "How can I prefetch a different model revision pinned by a project?"},
+    "evidence": [["docs/MODEL_STORAGE.md:23-25", "docs/MODEL_STORAGE.md:48-53"]],
+    "context": ["docs/decisions.md:228-230", "docs/MODEL_STORAGE.md:62-64", "docs/decisions.md:73-75"]
+  },
+  {
+    "id": "size",
+    "queries": {"zh": "只有八百万活跃参数，为什么模型文件还这么大？", "en": "What makes the model so heavy despite its small active parameter count?"},
+    "evidence": [["docs/BEKKO_EXPERIMENT.md:17-18"]],
+    "context": ["docs/BEKKO_EXPERIMENT.md:13-15", "docs/BEKKO_EXPERIMENT.md:101-102", "docs/decisions.md:66-68", "docs/MODEL_STORAGE.md:101-103"]
+  },
+  {
+    "id": "move",
+    "queries": {"zh": "把离线版复制到另一台机器，除了可执行文件还要带什么？"},
+    "evidence": [["docs/MODEL_STORAGE.md:10-12", "docs/MODEL_STORAGE.md:38-39", "docs/decisions.md:223-224"]],
+    "context": ["docs/SKILL_PLAN.md:181-182"]
+  },
+  {
+    "id": "store",
+    "queries": {"mixed": "Linux 下额外下载的模型保存在哪里，怎么覆盖默认路径？"},
+    "exact": true,
+    "evidence": [["docs/MODEL_STORAGE.md:69-70"]],
+    "context": ["AGENTS.md:19-20", "docs/decisions.md:77-78"]
+  },
+  {
+    "id": "staging",
+    "queries": {"zh": "文件暂存后我又保存了一版，现在搜索能查到哪一版？", "en": "Which text is searchable if I save more edits after staging a file?"},
+    "evidence": [["docs/decisions.md:195-197", "docs/DOCUMENT_MAINTENANCE.md:84-85", "AGENTS.md:66-67", "docs/SKILL_PLAN.md:89-89", "docs/DOCUMENT_MAINTENANCE.md:256-257"]],
+    "context": ["docs/DAEMON.md:56-58", "AGENTS.md:9-10", "docs/decisions.md:199-201"]
+  },
+  {
+    "id": "draft",
+    "queries": {"zh": "新写的草稿还没提交，怎样让搜索发现它？"},
+    "evidence": [["docs/DOCUMENT_MAINTENANCE.md:34-38", "docs/DOCUMENT_MAINTENANCE.md:52-55", "AGENTS.md:9-10", "docs/decisions.md:194-196", "docs/SKILL_PLAN.md:49-51"]],
+    "context": ["AGENTS.md:42-43", "docs/SKILL_PLAN.md:208-210", "docs/HANDOFF.md:61-64", "docs/decisions.md:13-14"]
+  },
+  {
+    "id": "metadata",
+    "queries": {"zh": "老文档没有任何元数据，能直接被索引吗？", "en": "Must I add frontmatter to legacy documents before indexing them?"},
+    "evidence": [["AGENTS.md:12-12", "AGENTS.md:62-63", "docs/HANDOFF.md:47-49", "docs/HANDOFF.md:278-278", "docs/HANDOFF.md:126-126", "docs/decisions.md:3-4", "docs/decisions.md:15-15", "docs/decisions.md:40-40", "docs/DOCUMENT_MAINTENANCE.md:20-21", "docs/DOCUMENT_MAINTENANCE.md:255-256"]],
+    "context": ["docs/BEKKO_EXPERIMENT.md:56-57", "docs/BEKKO_EXPERIMENT.md:92-93", "docs/decisions.md:112-113", "docs/HANDOFF.md:294-294"]
+  },
+  {
+    "id": "judgment",
+    "queries": {"zh": "两篇文档相互矛盾，谁来决定哪篇过时了，能不能删？"},
+    "evidence": [["AGENTS.md:13-14", "docs/decisions.md:32-34", "docs/HANDOFF.md:221-225", "docs/HANDOFF.md:287-288", "docs/DOCUMENT_MAINTENANCE.md:22-24"]],
+    "context": ["docs/DOCUMENT_MAINTENANCE.md:139-141", "docs/SKILL_PLAN.md:57-59"]
+  },
+  {
+    "id": "open",
+    "queries": {"en": "Why is there no command to open or read a file?"},
+    "evidence": [["docs/decisions.md:50-52"]],
+    "context": ["docs/HANDOFF.md:179-185", "docs/DOCUMENT_MAINTENANCE.md:22-24", "docs/SKILL_PLAN.md:41-45"]
+  },
+  {
+    "id": "config",
+    "queries": {"en": "Can den configuration come from environment variables?"},
+    "evidence": [["AGENTS.md:18-21", "docs/decisions.md:25-28"]],
+    "context": ["docs/MODEL_STORAGE.md:69-71", "docs/MODEL_STORAGE.md:95-96"]
+  },
+  {
+    "id": "status",
+    "queries": {"mixed": "den status 返回 ready 能保证索引已经是最新的吗？"},
+    "exact": true,
+    "evidence": [["docs/DAEMON.md:30-34"]],
+    "context": ["docs/DOCUMENT_MAINTENANCE.md:41-45", "docs/decisions.md:189-191"]
+  },
+  {
+    "id": "idle",
+    "queries": {"zh": "后台进程空闲多久会退出，反复查询状态能让它一直活着吗？"},
+    "evidence": [["docs/DAEMON.md:47-48"]],
+    "context": ["docs/DAEMON.md:30-32"]
+  },
+  {
+    "id": "downgrade",
+    "queries": {"en": "How can I downgrade to 0.3.0 without losing the project's model selection?"},
+    "exact": true,
+    "evidence": [["docs/DAEMON.md:123-126"], ["docs/DAEMON.md:126-128", "docs/HANDOFF.md:161-162"]],
+    "context": ["docs/MODEL_STORAGE.md:52-55"]
+  },
+  {
+    "id": "checksum",
+    "queries": {"mixed": "内置的 tokenizer.json 如何校验，损坏后怎么恢复？"},
+    "exact": true,
+    "evidence": [["docs/MODEL_STORAGE.md:16-18"], ["docs/MODEL_STORAGE.md:19-20"]],
+    "context": ["docs/decisions.md:223-225", "docs/MODEL_STORAGE.md:83-86"]
+  },
+  {
+    "id": "preview",
+    "queries": {"mixed": "要看带距离和哈希的完整原文，应该用 --full 还是 --debug？"},
+    "exact": true,
+    "evidence": [["docs/decisions.md:154-159"]],
+    "context": ["docs/decisions.md:129-131", "docs/decisions.md:170-173"]
+  },
+  {
+    "id": "pooling",
+    "queries": {"en": "How are token vectors pooled and normalized for semantic search?"},
+    "evidence": [["docs/BEKKO_EXPERIMENT.md:50-51", "docs/decisions.md:62-64"]],
+    "context": ["docs/DAEMON.md:71-75"]
+  },
+  {
+    "id": "codex",
+    "queries": {"mixed": "卸载 Codex 集成会删掉手改的 SKILL.md 和别的 hooks 吗？"},
+    "exact": true,
+    "evidence": [["docs/SKILL_PLAN.md:194-194"], ["docs/SKILL_PLAN.md:195-195"]],
+    "context": ["AGENTS.md:38-40", "docs/SKILL_PLAN.md:220-221"]
+  },
+  {
+    "id": "memory",
+    "queries": {"zh": "分词器共用一份以后，内存峰值能省多少？"},
+    "evidence": [["docs/DAEMON.md:194-197"]],
+    "context": ["docs/DAEMON.md:199-202", "docs/DAEMON.md:71-73"]
+  },
+  {
+    "id": "parallel",
+    "queries": {"en": "Do parallel indexing threads need independent inference sessions?"},
+    "evidence": [["docs/DAEMON.md:77-82", "docs/DAEMON.md:84-88", "docs/DAEMON.md:248-251"]],
+    "context": ["docs/DAEMON.md:9-10"]
+  }
+]

@@ -18,6 +18,9 @@ use std::{
 #[derive(Serialize, Deserialize)]
 struct Pipeline {
     model: ModelRef,
+    // The HF revision alone cannot distinguish derived and original weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_sha256: Option<String>,
     dimensions: usize,
     chunk_tokens: usize,
     overlap: usize,
@@ -25,9 +28,10 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn new(model: ModelRef, tokens: usize, overlap: usize) -> Self {
+    fn new(model: ModelRef, model_sha256: Option<&str>, tokens: usize, overlap: usize) -> Self {
         Self {
             model,
+            model_sha256: model_sha256.map(str::to_owned),
             dimensions: 384,
             chunk_tokens: tokens,
             overlap,
@@ -50,6 +54,7 @@ pub const MAX_THREADS: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 pub struct RefreshOptions<'a> {
+    pub model_sha256: Option<&'a str>,
     pub chunk_tokens: Option<u16>,
     pub overlap: Option<u16>,
     pub workers: Option<&'a ThreadPool>,
@@ -135,7 +140,7 @@ pub async fn refresh(
         "overlap must be smaller than min(256, chunk-tokens)"
     );
 
-    let pipeline = Pipeline::new(reference.clone(), tokens, overlap);
+    let pipeline = Pipeline::new(reference.clone(), options.model_sha256, tokens, overlap);
     let fingerprint = pipeline.fingerprint()?;
     let force = previous
         .as_ref()
@@ -753,6 +758,58 @@ mod tests {
         .unwrap();
         assert_eq!(generation(&pool).await, 1);
         assert_eq!(ModelRef::read(&root).unwrap().as_ref(), Some(&reference));
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn changing_weights_at_the_same_revision_rebuilds_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
+        fs::write(root.join("a.txt"), "unchanged").unwrap();
+        let pool = database::open(&root.join(".den/index.sqlite"))
+            .await
+            .unwrap();
+        let reference = ModelRef::new(
+            crate::models::BEKKO.into(),
+            crate::models::DEFAULT_REVISION.into(),
+        )
+        .unwrap();
+        let calls = AtomicUsize::new(0);
+        // A v0.3.2 pipeline has no artifact digest. Later runs can switch between
+        // bundled INT4 and upstream weights without changing the project pin.
+        for (digest, expected) in [
+            (None, 1),
+            (Some("int4"), 2),
+            (Some("int4"), 2),
+            (Some("upstream"), 3),
+            (Some("int4"), 4),
+        ] {
+            refresh(
+                &pool,
+                &root,
+                &reference,
+                RefreshOptions {
+                    model_sha256: digest,
+                    chunk_tokens: digest.is_none().then_some(180),
+                    ..Default::default()
+                },
+                |tokens, overlap| {
+                    assert_eq!(tokens, 180);
+                    Chunker::new(tokenizer(), tokens, overlap)
+                },
+                |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![1.0; 384])
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(generation(&pool).await, expected);
+            assert_eq!(calls.load(Ordering::Relaxed), expected as usize);
+            assert_eq!(ModelRef::read(&root).unwrap().as_ref(), Some(&reference));
+        }
         pool.close().await;
     }
 

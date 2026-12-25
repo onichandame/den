@@ -1,5 +1,5 @@
 //! Stage a native release alongside its verified, relocatable dependencies.
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use den::models::{select_reference, Bundle, ModelStore};
 use std::{fs, path::PathBuf};
 
@@ -18,7 +18,18 @@ fn main() -> Result<()> {
     fs::create_dir(&output)?;
     let dir = &bundle.directory;
     fs::create_dir(dir)?;
-    fs::copy(files.model, dir.join("model.onnx"))?;
+    // Quantize once while staging. End users load the verified ONNX directly.
+    let status = std::process::Command::new("python")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/bekko_quantize.py"
+        ))
+        .arg(files.model)
+        .arg(dir.join("model.onnx"))
+        .args(["--block", "32"])
+        .status()
+        .context("run the release quantizer with Python 3.12")?;
+    ensure!(status.success(), "Bekko INT4 conversion failed ({status})");
     fs::copy(files.tokenizer, dir.join("tokenizer.json"))?;
     fs::copy(&runtime, dir.join(bundle.library))?;
     fs::copy(notices.join("LICENSE"), dir.join("ONNX-LICENSE.txt"))?;

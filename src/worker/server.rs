@@ -79,6 +79,7 @@ pub(super) async fn run(
         root,
         pool,
         reference: files.reference,
+        model_sha256: files.model_sha256,
     };
     serve(listener, Arc::new(state)).await
 }
@@ -91,6 +92,7 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         &state.root,
         &state.reference,
         RefreshOptions {
+            model_sha256: Some(&state.model_sha256),
             workers: workers.as_deref(),
             chunk_tokens: request.chunk_tokens,
             overlap: request.overlap,
@@ -134,6 +136,7 @@ struct DaemonState {
     root: PathBuf,
     pool: sqlx::SqlitePool,
     reference: den::models::ModelRef,
+    model_sha256: String,
 }
 
 impl DaemonState {

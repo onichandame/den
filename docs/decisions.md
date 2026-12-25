@@ -229,3 +229,14 @@ Search and worker startup only read local assets. Honor the full project
 revision even if it differs from the bundle. Preserve explicit model
 fetches and the persistent store for other revisions and source builds.
 See [model storage](MODEL_STORAGE.md) for release preparation.
+
+## D-021: Quantize the bundled Bekko token table
+
+Use signed INT4 weights in groups of 32 for the default offline bundle.
+Keep the transformer layers, tokenizer and 384-dimensional output unchanged.
+Perform the conversion at packaging time and verify the derived model
+before shipping and loading it. See the [candidate results](EMBEDDING_CANDIDATES.md).
+
+Keep the full upstream commit in the project pin. Include the actual
+ONNX file digest in the index fingerprint so switching weights at the
+same revision rebuilds the vectors on the next search by the new worker.

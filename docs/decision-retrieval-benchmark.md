@@ -2,8 +2,9 @@
 
 Date: 2026-10-20
 
-Status: Accepted evaluation direction. This document records the approach;
-it does not claim that an executable benchmark is already implemented.
+The [v0.3.2 quality baseline](RETRIEVAL_QUALITY.md) implements the fixed
+passage, product and public SciFact evaluations with a BM25 control.
+Hybrid retrieval remains a future comparison.
 
 ## Context
 
@@ -151,7 +152,6 @@ Git when the executable benchmark is implemented. Record the source revision,
 candidate paths, chunking rules, model revision/artifact identity, runtime
 version, CLI settings, and relevance-judgment version for each run.
 
-Report this decision as documentation only until runnable verification exists.
 Do not claim that tracking-rule resolution, staged indexing, search, or hook
 blocking passed merely because an embedding probe succeeded. Those Git
 integration properties require their own behavioral tests.

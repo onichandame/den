@@ -101,6 +101,7 @@ pub struct ModelStore {
 pub struct ModelFiles {
     pub reference: ModelRef,
     pub model: PathBuf,
+    pub model_sha256: String,
     pub tokenizer: PathBuf,
 }
 
@@ -412,19 +413,19 @@ impl ModelStore {
                     artifact.filename
                 )
             })?;
-            paths.push((artifact.filename.as_str(), path));
+            paths.push((artifact, path));
         }
+        let (weights, model) = paths
+            .iter()
+            .find(|(file, _)| file.filename == FILES[0])
+            .context("model missing")?;
         Ok(ModelFiles {
             reference,
-            model: paths
-                .iter()
-                .find(|(name, _)| *name == FILES[0])
-                .context("model missing")?
-                .1
-                .clone(),
+            model: model.clone(),
+            model_sha256: weights.sha256.clone(),
             tokenizer: paths
                 .iter()
-                .find(|(name, _)| *name == FILES[1])
+                .find(|(file, _)| file.filename == FILES[1])
                 .context("tokenizer missing")?
                 .1
                 .clone(),
