@@ -1,3 +1,5 @@
+#[cfg(feature = "codex")]
+mod codex;
 mod ipc;
 mod preview;
 mod worker;
@@ -33,6 +35,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage the optional user-level Codex skill and startup hint.
+    #[cfg(feature = "codex")]
+    Codex(codex::Args),
+
     /// Download or list persistent, commit-pinned local models.
     Model {
         #[command(subcommand)]
@@ -188,6 +194,8 @@ struct StatusArgs {
 
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(feature = "codex")]
+        Command::Codex(args) => codex::run(args)?,
         Command::Model { command } => match command {
             ModelCommand::Fetch {
                 revision,
@@ -422,6 +430,14 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn codex_is_optional() {
+        assert_eq!(
+            Cli::command().find_subcommand("codex").is_some(),
+            cfg!(feature = "codex")
+        );
     }
 
     #[test]

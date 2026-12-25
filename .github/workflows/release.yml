@@ -18,6 +18,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - run: cargo test --locked --no-default-features --features bekko --bin den codex_is_optional
       - run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
   build:
     needs: test
@@ -44,9 +45,9 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: |
-          mkdir staging
-          cp target/${{ matrix.target }}/release/den staging/den
-          tar -czf den-${GITHUB_REF_NAME}-${{ matrix.asset }}.tar.gz -C staging den
+          archive="den-${GITHUB_REF_NAME}-${{ matrix.asset }}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C target/${{ matrix.target }}/release den
+          sh tests/install.sh "$archive" "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4
         with:
           name: den-${{ matrix.asset }}

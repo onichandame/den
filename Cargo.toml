@@ -43,7 +43,8 @@ tar = "0.4"
 zip = "6"
 
 [features]
-default = ["bekko"]
+default = ["bekko", "codex"]
+codex = []
 bekko = ["dep:ort"]
 
 

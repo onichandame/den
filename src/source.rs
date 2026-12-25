@@ -43,6 +43,54 @@ pub fn repository(path: Option<&Path>) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
+/// Cheap discovery for a session hook. Never open document contents, consult
+/// the index database or invoke a repository's configured fsmonitor command.
+#[cfg(feature = "codex")]
+pub fn has_document_candidate(cwd: &Path) -> Result<bool> {
+    let probe = |dir: &Path, args: &[&str], input| {
+        let mut flags = vec!["-c", "core.fsmonitor=false"];
+        flags.extend_from_slice(args);
+        git(dir, &flags, input)
+    };
+    let root = probe(cwd, &["rev-parse", "--show-toplevel"], None)?;
+    let root = Path::new(std::str::from_utf8(&root)?.trim_end_matches(['\r', '\n']));
+    ensure!(root.is_absolute(), "expected an absolute Git root");
+    // Attribute pathspecs can miss untracked drafts. Ask Git about each path.
+    let paths = probe(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            ":(exclude).den",
+        ],
+        None,
+    )?;
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    let attrs = probe(
+        root,
+        &["check-attr", "-z", "--stdin", "den-knowledge"],
+        Some(paths),
+    )?;
+    let mut fields = attrs.split(|b| *b == 0);
+    while let Some(name) = fields.next().filter(|p| !p.is_empty()) {
+        if fields.next() != Some(b"den-knowledge") || fields.next() != Some(b"set") {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(name) {
+            if validate_path(path).is_ok() && root.join(path).is_file() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn git(root: &Path, args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     // File discovery belongs to the worktree, independent of the launcher.

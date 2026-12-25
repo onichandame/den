@@ -11,8 +11,8 @@ I believe that documents are written to be found and read. Hence the problem is 
 `den` is a local search engine that help you find relevant docs with a simple `den search 'UI decisions'` query.
 
 Search refreshes the local index on demand, including selected drafts before
-`git add`. See the [document maintenance roadmap](docs/DOCUMENT_MAINTENANCE.md)
-for the proposed change review workflow.
+`git add`. See [Codex integration](#optional-codex-integration) for the optional
+search skill and startup hint.
 
 ## Upgrading to 0.3.0
 
@@ -102,6 +102,41 @@ If den detects a save while preparing an update, it checks the worktree
 again and retries the refresh once. If the files keep changing, wait for
 edits to finish and search again. Changes made after the final check can
 appear on the next search.
+
+## Optional Codex integration
+
+The single `den` binary includes the [search skill](skills/den/SKILL.md).
+Installing den leaves Codex settings untouched. To enable the skill and
+startup hint for your account, put den on PATH and run
+
+```sh
+den codex install
+den codex status
+```
+
+Restart Codex and use [`/hooks`](https://learn.chatgpt.com/docs/hooks)
+to review and trust the new SessionStart command. A new session in a
+worktree with documents selected by `den-knowledge` receives a short
+hint to use the skill for project decisions and conventions. You can
+also request `$den` explicitly. No project prompt or Git hook is required.
+
+The startup check reads Git path and attribute information and checks
+which den is on PATH. The hint includes the installed skill path and
+excludes project filenames and document text.
+The check never starts the worker or downloads model assets.
+Review any Codex command permission requests separately.
+
+The default directory is `~/.codex`. For a custom Codex home, pass
+`--codex-home <directory>` to each command. Run `den codex install`
+again after upgrading to update the skill. To remove the integration
+before deleting den, run `den codex uninstall`. This command
+preserves edited skill text and unrelated hooks. See the
+[installation details](docs/SKILL_PLAN.md#sp3--codex-installation)
+for ownership checks and recovery.
+
+The `codex` Cargo feature is enabled by default. To build den with
+semantic search and omit all Codex commands and embedded skill text, run
+`cargo build --release --locked --no-default-features --features bekko`.
 
 ## Daemon
 

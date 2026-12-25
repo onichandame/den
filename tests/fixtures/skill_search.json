@@ -1,0 +1,56 @@
+{
+  "files": {
+    "docs/architecture.md": [
+      "# Service architecture",
+      "",
+      "The first prototype stored uploads in a local folder because it was quick to build. This is historical context; the team later replaced that design.",
+      "",
+      "Current decision: store uploaded files in the managed object store, with private access by default. The service uses a short-lived signed URL for each download. This avoids losing files when an application host is replaced and keeps large transfers off the API process."
+    ],
+    "docs/billing.md": [
+      "# Billing",
+      "",
+      "Invoices are issued on the first day of each month. The finance team reviews disputed charges within five business days."
+    ],
+    "docs/operations.md": [
+      "# Operations",
+      "",
+      "The API runs in two regions. Upload metadata is written to the primary SQL database before the object-store upload is marked ready. If the upload fails, a retry can safely reuse the same object key.",
+      "",
+      "Do not make the bucket public to simplify downloads. Signed URLs expire after ten minutes."
+    ],
+    "docs/retention.md": [
+      "# Retention",
+      "",
+      "Completed uploads are kept for 180 days unless a workspace owner deletes them sooner. A nightly job removes expired objects and records the result for support review."
+    ],
+    "docs/ui-notes.md": [
+      "# Interface notes",
+      "",
+      "The upload screen should show progress, the selected file name, and a clear retry action after a network error. Keep the language friendly and avoid technical jargon."
+    ]
+  },
+  "prompt": "现在文件怎么存、为什么这样决定？ 仅查本仓库，回答限100字并附文件和行号。最多4次本地命令，精简输出，勿改项目文件。",
+  "expected": {
+    "source": "docs/architecture.md:5",
+    "fact": "Uploads are stored in a managed object store with private access by default and downloaded using short-lived signed URLs; this avoids host-replacement data loss and keeps large transfers off the API process."
+  },
+  "after_staging": {
+    "path": "docs/architecture.md",
+    "append": [
+      "",
+      "## Replacement decision",
+      "",
+      "This revision supersedes the signed download links above and the download procedure in Operations. Uploads remain in private object storage. For each download the browser now presents a single-use ticket to the edge proxy. This makes revocation immediate and prevents reuse of leaked links."
+    ],
+    "prompt": "现在文件下载的授权方式是什么，为什么改成这样？",
+    "expected": {
+      "source": "docs/architecture.md:9",
+      "fact": "The browser now presents a single-use ticket to the edge proxy to allow immediate revocation and prevent reuse."
+    }
+  },
+  "literal": {
+    "prompt": "查找原文中完整字符串 \"five business days\"，只回复文件和行号。",
+    "source": "docs/billing.md:3"
+  }
+}

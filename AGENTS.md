@@ -30,7 +30,14 @@ den daemon status
 den status
 den model fetch
 den model list
+den codex install
+den codex status
+den codex uninstall
 ```
+
+The default `codex` feature embeds the skill in den. Only explicit
+`den codex install` and `den codex uninstall` manage user-level Codex files.
+Use `--codex-home <directory>` with a temporary home in tests.
 
 Search refreshes the worktree index on demand. Do not install a hook,
 stage a document or invoke a separate indexing command to make it searchable.
