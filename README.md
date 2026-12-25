@@ -14,6 +14,17 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
+## Upgrading to 0.3.2
+
+Stop the worker in each active worktree with `den daemon stop`, then
+rerun the installer or extract the entire release archive. Keep the
+`den-assets-*` directory beside the executable. The default model now
+works offline on first search. Existing project pins still apply.
+
+For source builds or a project pinned to a different revision, see
+[storage and releases](#storage-and-releases) before going offline.
+If upgrading from 0.3.0 or earlier, also follow the notes below.
+
 ## Upgrading to 0.3.1
 
 Run `den daemon stop` in each active worktree before replacing the binary.

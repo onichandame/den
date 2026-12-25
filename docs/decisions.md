@@ -220,10 +220,10 @@ for timestamp assumptions and recovery.
 
 ## D-020: Ship offline search assets with den
 
-Distribute the pinned Bekko weights, tokenizer and platform ONNX Runtime
-with the executable in each release archive. Verify them and use them in
-place. This supersedes first-use downloads in D-008 and D-009 and accepts
-a compressed distribution above 100 MB.
+**Accepted for 0.3.2.** Distribute the pinned Bekko weights, tokenizer
+and platform ONNX Runtime with the executable in each release archive.
+Verify them and use them in place. This supersedes first-use downloads
+in D-008 and D-009 and accepts a compressed distribution above 100 MB.
 
 Search and worker startup only read local assets. Honor the full project
 revision even if it differs from the bundle. Preserve explicit model
