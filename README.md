@@ -14,7 +14,7 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
-## Upgrading to 0.3.3
+## Upgrading to 0.3.4
 
 Stop the worker in each active worktree with `den daemon stop` before
 installing the new release. The first search rebuilds the index once

@@ -232,7 +232,7 @@ See [model storage](MODEL_STORAGE.md) for release preparation.
 
 ## D-021: Quantize the bundled Bekko token table
 
-**Accepted for 0.3.3.** Use signed INT4 weights in groups of 32 for the
+**Accepted for 0.3.4.** Use signed INT4 weights in groups of 32 for the
 default offline bundle.
 Keep the transformer layers, tokenizer and 384-dimensional output unchanged.
 Perform the conversion at packaging time and verify the derived model
