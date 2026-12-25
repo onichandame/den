@@ -5,6 +5,43 @@ SHA, not the version of the Rust download library. The initial supported model
 is `hotchpotch/bekko-embedding-v1-a8m`. Additional models require an explicit
 artifact and encoding contract before use.
 
+## Offline releases
+
+Every native package includes a `den-assets-*` directory beside the
+executable. Its name identifies the model revision prefix and the native
+runtime package. Keep both together when copying or extracting den.
+Reinstalling the same model and runtime reuses the directory. Updates
+download the complete archive, even when only the CLI changed.
+
+On startup den resolves this directory from the executable path and
+checks the model, tokenizer and runtime against SHA-256 digests embedded
+in the binary. The default model loads directly from there, with no
+copy into user data. `--runtime` overrides the library. Missing or damaged
+bundled files require reinstalling the complete archive.
+`den model list` includes the bundled revision once.
+
+Search and daemon startup never fetch missing assets. A project pin
+takes precedence over the default. For another revision, prepare the
+user store with `den model fetch --project-dir .` while online. For a
+source build without a bundle, `den model fetch` prepares both the default
+model and ONNX Runtime. A release with a matching pin verifies its
+bundle instead.
+
+To stage a native build for an offline machine, run on the target platform
+with a new output directory and network access or a prepared user store.
+
+```sh
+cargo build --locked --release --bin den
+cargo run --locked --release --example release_bundle -- target/release/den target/package
+```
+
+On Windows use `target/release/den.exe`. Copy the entire output directory.
+The staging tool includes the [Bekko](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m)
+and [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.0)
+licenses and the runtime's third-party notices. When updating pins, verify
+the upstream files and update the digests in [bundle.rs](../src/models/bundle.rs).
+Keep generated packages and weights outside Git.
+
 ## Use
 
 ```sh
@@ -27,10 +64,10 @@ pass `--revision <full-commit-sha>`. Omitting `--project-dir` prepares assets
 without writing a project reference. The Bekko example defaults its project
 directory to `.`.
 
-## Locations And Integrity
+## User store locations and integrity
 
 On Linux the default root is `$XDG_DATA_HOME/den`, falling back to
-`~/.local/share/den`. `--data-dir <path>` overrides the complete root. Other
+`~/.local/share/den`. `--data-dir <path>` overrides this store. Other
 platforms use their standard application data directory through `dirs`.
 
 Model assets, manifests and locks live below this root's `models/` directory.
@@ -39,7 +76,7 @@ revisions. Although the library calls its storage API `Cache`, den treats it as
 persistent application data: no automatic expiration or cleanup is scheduled.
 The project stores logical model references and rebuildable index state only;
 it stores no absolute model paths. ONNX Runtime is retained under the same
-data root's `runtime/` directory when installed by den. Indexing automatically
+data root's `runtime/` directory when installed by den. Without a bundle, the worker
 uses the unique runtime found there; `--runtime` remains an explicit override
 when several runtimes are installed or when using a development build.
 

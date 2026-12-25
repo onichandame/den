@@ -34,6 +34,8 @@ jobs:
       - run: cargo test --locked --release --target ${{ matrix.target }} --all-targets
       - name: Download and load native ONNX Runtime
         run: cargo test --locked --release --target ${{ matrix.target }} --test windows -- --ignored --exact windows_runtime_loads
+      - name: Stage the verified offline release
+        run: cargo run --locked --release --target ${{ matrix.target }} --example release_bundle -- target/${{ matrix.target }}/release/den.exe target/package
       - name: Test the worker, on-demand search and CRLF checkout with the pinned model
         timeout-minutes: 15
         run: cargo test --locked --release --target ${{ matrix.target }} --test search_cli -- --ignored --test-threads=1 --nocapture
@@ -50,7 +52,7 @@ jobs:
           & $exe model list --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $archive = Join-Path $PWD "den-$version-${{ matrix.asset }}.zip"
-          Compress-Archive -LiteralPath $exe -DestinationPath $archive
+          [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $PWD "target/package"), $archive)
           "archive=$archive" >> $env:GITHUB_OUTPUT
           "version=$version" >> $env:GITHUB_OUTPUT
           .\tests\install.ps1 -ArchivePath $archive -Version $version

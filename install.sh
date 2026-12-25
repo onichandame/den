@@ -18,16 +18,30 @@ asset="den-${version}-${target}.tar.gz"
 matches_version() {
   [ -x "$1" ] && reported=$("$1" --version 2>/dev/null) && [ "$reported" = "den ${version#v}" ]
 }
-if matches_version "$install_dir/den"; then
+mkdir -p "$install_dir"
+tmp=$(mktemp -d "$install_dir/.den-XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+# An empty store prevents a source build or an old cached model masking a missing bundle.
+has_bundle() {
+  models=$("$1" model list --data-dir "$tmp/empty" 2>/dev/null) && [ -n "$models" ]
+}
+if matches_version "$install_dir/den" && has_bundle "$install_dir/den"; then
   echo "den $version is already installed"
   exit 0
 fi
 
-mkdir -p "$install_dir"
-tmp=$(mktemp -d "$install_dir/.den-XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
 curl -fL "https://github.com/$repo/releases/download/$version/$asset" -o "$tmp/$asset"
-tar -xzf "$tmp/$asset" -C "$tmp" den
+bundle=$(tar -tzf "$tmp/$asset" | sed -n 's,^\(den-assets-[a-zA-Z0-9_.-]*\)/model.onnx$,\1,p')
+case "$bundle" in
+  '')
+    # Keep existing binary-only releases installable by version.
+    case "$version" in
+      v0.1.*|v0.2.*|v0.3.0|v0.3.1) tar -xzf "$tmp/$asset" -C "$tmp" den ;;
+      *) echo "den: missing offline bundle in $asset" >&2; exit 1 ;;
+    esac ;;
+  *[!a-zA-Z0-9_.-]*) echo "den: invalid bundle name" >&2; exit 1 ;;
+  *) tar -xzf "$tmp/$asset" -C "$tmp" den "$bundle" ;;
+esac
 if [ ! -f "$tmp/den" ] || [ -L "$tmp/den" ] || [ -d "$install_dir/den" ]; then
   echo "den: expected a regular file" >&2
   exit 1
@@ -36,6 +50,22 @@ chmod 0755 "$tmp/den"
 if ! matches_version "$tmp/den"; then
   echo "den: $asset did not report the expected version $version" >&2
   exit 1
+fi
+if [ -n "$bundle" ]; then
+  if [ -L "$tmp/$bundle" ] || [ -L "$install_dir/$bundle" ] || ! has_bundle "$tmp/den"; then
+    echo "den: invalid offline bundle in $asset" >&2
+    exit 1
+  fi
+  for file in "$tmp/$bundle/"* "$tmp/$bundle/Bekko-LICENSE.txt" "$tmp/$bundle/ONNX-LICENSE.txt" "$tmp/$bundle/ThirdPartyNotices.txt"; do
+    [ -f "$file" ] && [ ! -L "$file" ] || { echo "den: invalid bundle entry $file" >&2; exit 1; }
+  done
+  # Publish assets first. Updates with the same model and runtime reuse the directory.
+  mkdir -p "$install_dir/$bundle"
+  for file in "$tmp/$bundle/"*; do
+    dest="$install_dir/$bundle/${file##*/}"
+    [ ! -d "$dest" ] && [ ! -L "$dest" ] || exit 1
+    cmp -s "$file" "$dest" || mv -f "$file" "$dest"
+  done
 fi
 mv -f "$tmp/den" "$install_dir/den"
 echo "Installed den $version at $install_dir/den"

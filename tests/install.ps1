@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $installer = Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1'
 $package = Get-Item -LiteralPath $ArchivePath
-if ($package.Name -cnotin @("den-$Version-windows-x86_64.zip", "den-$Version-windows-aarch64.zip")) {
+if (@("den-$Version-windows-x86_64.zip", "den-$Version-windows-aarch64.zip") -cnotcontains $package.Name) {
     throw "Unexpected release filename: $($package.Name)"
 }
 
@@ -41,6 +41,22 @@ try {
         throw "Unexpected installed version: $actual"
     }
 
+    $root = Join-Path $bin 'project'
+    $empty = Join-Path $bin 'empty'
+    git init -q $root
+    if ($LASTEXITCODE -ne 0) { throw 'git init failed' }
+    try {
+        Set-Content -Encoding Ascii -LiteralPath (Join-Path $root '.gitattributes') -Value '*.md den-knowledge'
+        Set-Content -Encoding Ascii -LiteralPath (Join-Path $root 'note.md') -Value 'A violet lighthouse'
+        $results = & $exe search 'violet lighthouse' --repo $root --data-dir $empty --compact
+        if ($LASTEXITCODE -ne 0 -or "$results" -notmatch 'note\.md:1' -or (Test-Path -LiteralPath $empty)) {
+            throw "Offline search failed: $results"
+        }
+    } finally {
+        & $exe daemon stop --repo $root
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
+
     $hash = (Get-FileHash -LiteralPath $exe).Hash
     Set-Content -LiteralPath $exe -Value 'old binary'
     & $installer -InstallDir $bin -Version $Version
@@ -64,7 +80,7 @@ try {
         throw 'Expected installer to reject a mismatched binary'
     }
     if ((Get-FileHash -LiteralPath $exe).Hash -ne $beforeHash -or
-        @(Get-ChildItem -LiteralPath $bin -Force).Count -ne 1) {
+        @(Get-ChildItem -LiteralPath $bin -Force).Count -ne 2) {
         throw 'Failed upgrade changed the installation or left temporary files'
     }
 }

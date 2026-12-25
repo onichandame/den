@@ -20,9 +20,9 @@ and which sources you checked instead.
 Run from the project or pass `--repo <root>`. Search refreshes the local
 index from saved files selected by the `den-knowledge` Git attribute.
 This includes eligible untracked drafts and edits made after staging.
-Search can start a worker and download missing model and runtime files.
-If those effects conflict with offline or read-only constraints, use
-local file search.
+Search can start a local worker and write the index. Complete releases
+search offline. Older versions through 0.3.1 may download missing assets.
+If these effects conflict with the user's constraints, use local file search.
 
 Start with a short question in the user's language. For evidence, request
 one passage per file. For locations alone, use compact output.

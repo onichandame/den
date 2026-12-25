@@ -117,6 +117,32 @@ impl Drop for Worker<'_> {
 }
 
 #[test]
+fn missing_project_pin_does_not_bootstrap_a_store_or_change_the_pin() {
+    use den::models::{ModelRef, BEKKO};
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    run(root, "git", &["init", "-q"]);
+    let pin = ModelRef::new(BEKKO.into(), "a".repeat(40)).unwrap();
+    pin.write(root).unwrap();
+    for args in [
+        ["search", "query", "--data-dir", "empty"].as_slice(),
+        &["daemon", "start", "--data-dir", "empty"],
+    ] {
+        let out = command(root, DEN, args).output().unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            error.contains(&format!("den model fetch --revision {}", pin.revision)),
+            "{error}"
+        );
+        assert!(!root.join("empty").exists());
+        assert_eq!(ModelRef::read(root).unwrap().as_ref(), Some(&pin));
+        assert_stopped(root);
+    }
+}
+
+#[test]
 fn invalid_project_reference_reports_the_child_error() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
@@ -571,7 +597,7 @@ fn linked_worktrees_keep_separate_workers_and_knowledge() {
 }
 
 #[test]
-#[ignore = "uses the pinned Bekko model and ONNX Runtime, downloading them if absent"]
+#[ignore = "requires the pinned Bekko model and ONNX Runtime"]
 fn search_formats_use_the_same_worktree_content() {
     let dir = tempfile::Builder::new()
         .prefix("den 验收 ")

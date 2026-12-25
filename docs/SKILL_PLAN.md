@@ -31,8 +31,8 @@ by keeping the entry point short and using the installed CLI's
    version. Check `den --version` on first use in an unfamiliar environment.
    Run from the intended project or supply `--repo`. Start with a short
    question in the user's language. Use `--path` for a known
-   repository-relative prefix. The first search can download the pinned
-   model and runtime, start a worker and refresh the local index. Respect
+   repository-relative prefix. The first search starts a worker and
+   refreshes the local index. Older releases through 0.3.1 may download assets. Respect
    offline and read-only constraints.
 3. **Keep the first response small.** For a question needing evidence, try
    `den search "为什么取消提交钩子，改为搜索时按需索引" --json -n 3 --max-passages 1`.
@@ -178,7 +178,7 @@ It leaves open whether the guidance improves answers on larger projects.
 
 ## SP3 · Codex installation
 
-Each release archive contains one den executable. The default `codex`
+Complete releases ship den with its offline assets. The default `codex`
 Cargo feature includes [the commands](../src/codex.rs), startup detection
 and embedded `SKILL.md`. To keep search and exclude the integration,
 build with `--no-default-features --features bekko`. There is no Python

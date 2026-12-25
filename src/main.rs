@@ -7,7 +7,7 @@ mod worker;
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use den::{
-    models::{select_reference, ModelStore},
+    models::{select_reference, Bundle, ModelStore, DEFAULT_REVISION},
     search::Response as SearchResponse,
     source::repository,
 };
@@ -85,7 +85,7 @@ enum DaemonCommand {
 
 #[derive(Debug, Subcommand)]
 enum ModelCommand {
-    /// Prepare the pinned Bekko assets.
+    /// Verify bundled assets or download the pinned model and runtime for local use.
     Fetch {
         /// Exact HF commit hash for development overrides; defaults to the built-in pin.
         #[arg(long)]
@@ -156,7 +156,7 @@ struct SearchArgs {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
-    /// ONNX Runtime shared library override. Normally downloaded automatically.
+    /// ONNX Runtime shared library override. Defaults to the bundled library.
     #[arg(long)]
     runtime: Option<PathBuf>,
 
@@ -206,7 +206,17 @@ async fn run(cli: Cli) -> Result<()> {
                 let store = ModelStore::new(data_dir.as_deref())?;
                 let reference =
                     select_reference(&store, project_dir.as_deref(), revision.as_deref())?;
-                let files = store.ensure(&reference)?;
+                let bundle = Bundle::discover()?;
+                let (files, location) = match &bundle {
+                    Some(bundle) if reference.revision == DEFAULT_REVISION => {
+                        (bundle.model()?, bundle.directory.as_path())
+                    }
+                    _ => (store.ensure(&reference)?, store.root()),
+                };
+                match bundle.as_ref() {
+                    Some(bundle) => bundle.runtime()?,
+                    None => store.ensure_runtime()?,
+                };
                 if let Some(project) = project_dir {
                     files.reference.write(&project)?;
                 }
@@ -217,12 +227,20 @@ async fn run(cli: Cli) -> Result<()> {
                         "Ready: {}@{}\nPersistent data: {}",
                         reference.model,
                         reference.revision,
-                        store.root().display()
+                        location.display()
                     );
                 }
             }
             ModelCommand::List { data_dir, json } => {
-                let installed = ModelStore::new(data_dir.as_deref())?.installed()?;
+                let mut installed = ModelStore::new(data_dir.as_deref())?.installed()?;
+                if let Some(bundle) = Bundle::discover()? {
+                    let reference = bundle.model()?.reference;
+                    bundle.runtime()?;
+                    if !installed.contains(&reference) {
+                        installed.push(reference);
+                        installed.sort_by(|a, b| a.revision.cmp(&b.revision));
+                    }
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&installed)?);
                 } else {

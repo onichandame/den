@@ -40,10 +40,32 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
-        if ($zip.Entries.Count -ne 1 -or $zip.Entries[0].FullName -cne 'den.exe') {
-            throw "den: expected only den.exe at the root of $asset"
+        $bundle = $null
+        $required = @('model.onnx', 'tokenizer.json', 'onnxruntime.dll',
+                      'Bekko-LICENSE.txt', 'ONNX-LICENSE.txt', 'ThirdPartyNotices.txt')
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName -ceq 'den.exe') {
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $candidate)
+                continue
+            }
+            if ($entry.FullName -cnotmatch '\A(den-assets-[a-zA-Z0-9_.-]+)[/\\]([^/\\]+)\z' -or
+                $required -cnotcontains $Matches[2]) {
+                throw "den: unexpected entry in $asset"
+            }
+            if (!$bundle) {
+                $bundle = $Matches[1]
+                $source = Join-Path $stage $bundle
+                [void][IO.Directory]::CreateDirectory($source)
+            }
+            if ($bundle -cne $Matches[1]) { throw "den: multiple asset directories in $asset" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $source $Matches[2]))
         }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.Entries[0], $candidate)
+        if (!$bundle -and $Version -cnotmatch '^v0\.(1\.\d+|2\.\d+|3\.[01])$') {
+            throw "den: missing offline bundle in $asset"
+        }
+        if ($bundle -and $zip.Entries.Count -ne ($required.Count + 1)) {
+            throw "den: incomplete offline bundle in $asset"
+        }
     } finally {
         $zip.Dispose()
     }
@@ -51,6 +73,25 @@ try {
     $reported = & $candidate --version
     if ($LASTEXITCODE -ne 0 -or "$reported" -cne "den $($Version.Substring(1))") {
         throw "den: $asset did not report the expected version $Version"
+    }
+
+    if ($bundle) {
+        $models = & $candidate model list --data-dir (Join-Path $stage 'empty')
+        if ($LASTEXITCODE -ne 0 -or !$models) { throw "den: invalid offline bundle in $asset" }
+        $assets = Join-Path $InstallDir $bundle
+        $directory = [IO.Directory]::CreateDirectory($assets)
+        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "den: refusing to install into a linked directory $assets"
+        }
+        foreach ($name in $required) {
+            $from = Join-Path $source $name
+            $to = Join-Path $assets $name
+            if (![IO.File]::Exists($to)) {
+                [IO.File]::Move($from, $to)
+            } elseif ((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash) {
+                [IO.File]::Replace($from, $to, [NullString]::Value)
+            }
+        }
     }
 
     if (-not [IO.File]::Exists($destination)) {

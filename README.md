@@ -45,13 +45,20 @@ Den never edits hooks on upgrade.
 
 ## Install
 
+The complete release archive includes the executable, the Bekko model,
+its tokenizer and the native ONNX Runtime. With Git installed, you can
+unpack the archive on an offline machine and search immediately. Keep
+the `den-assets-*` directory beside the executable when moving it.
+Older archives through 0.3.1 contain only the executable and can
+download assets on first use.
+
 ### Linux and macOS
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | sh
 ```
 
-The installer puts the release binary in `$HOME/.local/bin`.
+The installer puts the executable and its assets in `$HOME/.local/bin`.
 Add that directory to `PATH` when the installer reports it is missing.
 Run the install command again to upgrade den.
 
@@ -72,7 +79,7 @@ The script selects the x64 or ARM64 ZIP for your machine and installs
 session. Add that directory to your user PATH for new terminals.
 Use `-InstallDir` to choose another directory and `-Version vX.Y.Z` to pin a
 [release](https://github.com/onichandame/den/releases) that includes Windows
-assets. If local policy blocks scripts, extract `den.exe` from the matching
+assets. If local policy blocks scripts, extract the entire matching
 release ZIP into the same directory.
 
 Before upgrading on Windows, run `den daemon stop` in each repository
@@ -122,7 +129,7 @@ place, save that document again with a fresh timestamp before searching.
 
 ## Optional Codex integration
 
-The single `den` binary includes the [search skill](skills/den/SKILL.md).
+The `den` binary includes the [search skill](skills/den/SKILL.md).
 Installing den leaves Codex settings untouched. To enable the skill and
 startup hint for your account, put den on PATH and run
 
@@ -159,7 +166,7 @@ semantic search and omit all Codex commands and embedded skill text, run
 
 Each worktree gets a separate background worker and `.den/index.sqlite`.
 The first search starts the worker and builds the index. Starting the worker
-loads the pinned model and ONNX Runtime, downloading them if absent.
+loads the pinned model and ONNX Runtime from local files. Neither command downloads assets.
 Use `den daemon start` to warm it up without indexing any documents.
 The worker exits after 30 minutes of inactivity.
 
@@ -264,15 +271,19 @@ syntax and no terminal escapes. Use `--json` for complete source excerpts.
 
 ## Storage and releases
 
-Model and runtime files persist in the platform user data directory
-(`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux). `--data-dir` overrides
-this location. The built-in Bekko revision is
-`c721113d59a1d91b447450324f51c4b3332c924a`.
+The bundled Bekko revision is `c721113d59a1d91b447450324f51c4b3332c924a`.
+If your project pins a different revision, run `den model fetch --project-dir .`
+while online to prepare it. Additional models live in the platform user
+data directory (`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux).
+`--data-dir` overrides this store. It leaves bundled assets in place.
+See [model storage](docs/MODEL_STORAGE.md) for packaging and recovery.
 
 The [release workflow](.github/workflows/release.yml) builds x86_64 and ARM64
 packages for Linux, macOS and Windows when a `vX.Y.Z` tag matches the version
 in `Cargo.toml`. Linux binaries require glibc. Build from source with
-`cargo build --release --locked`.
+`cargo build --release --locked`. For a standalone source build, run
+`cargo run --release --locked -- model fetch` once to prepare the model
+and runtime before searching.
 
 ### Windows Git integration
 

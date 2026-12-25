@@ -7,7 +7,7 @@ path. The listener limits access to that user and the client checks the
 pipe owner. No network port or system service is needed.
 
 The worker loads the pinned embedding model, tokenizer, ONNX Runtime and
-SQLite pool once. It then serves newline-delimited JSON requests.
+SQLite pool once. Startup uses only [local assets](MODEL_STORAGE.md). It then serves newline-delimited JSON requests.
 
 ```text
 den daemon start --repo PATH
@@ -139,10 +139,11 @@ both successful reads and failures within the request.
 ## Verification
 
 With Git installed, run the offline tests and then the real worker tests.
-The latter download the pinned model and runtime if needed.
+For source builds, prepare the pinned model and runtime before the worker tests.
 
 ```sh
 cargo test --locked --all-targets --features bekko
+cargo run --locked --release -- model fetch
 cargo test --locked --release --test search_cli -- --ignored --test-threads=1
 ```
 

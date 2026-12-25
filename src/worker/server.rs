@@ -9,7 +9,7 @@ use den::{
     database,
     embedding::Bekko,
     index::{RefreshOptions, MAX_THREADS},
-    models::{select_reference, ModelStore},
+    models::{select_reference, Bundle, ModelStore, DEFAULT_REVISION},
     source::DocumentCache,
 };
 use interprocess::local_socket::tokio::{prelude::*, Listener, Stream};
@@ -42,11 +42,20 @@ pub(super) async fn run(
     let store = ModelStore::new(data_dir.as_deref())?;
     let reference = select_reference(&store, Some(&root), None)?;
     eprintln!("Preparing pinned model and tokenizer");
-    let files = store.ensure(&reference)?;
+    let bundle = Bundle::discover()?;
+    let files = match &bundle {
+        Some(bundle) if reference.revision == DEFAULT_REVISION => bundle.model()?,
+        _ => store.local(&reference)?,
+    };
     eprintln!("Preparing ONNX Runtime");
     let runtime = match runtime {
         Some(path) => path,
-        None => store.ensure_runtime()?,
+        None => match &bundle {
+            Some(bundle) => bundle.runtime()?,
+            None => store
+                .runtime()
+                .context("install the full den archive or run `den model fetch`")?,
+        },
     };
     ort::init_from(
         runtime

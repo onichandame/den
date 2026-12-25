@@ -14,6 +14,9 @@ use hf_hub::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod bundle;
+pub use bundle::Bundle;
+
 const ORT_VERSION: &str = "1.22.0";
 
 pub const BEKKO: &str = "hotchpotch/bekko-embedding-v1-a8m";
@@ -183,7 +186,17 @@ impl ModelStore {
             return Ok(path);
         }
         let (asset, archive_ext, library) = runtime_asset()?;
-        let target = self.root.join("runtime").join(asset);
+        let runtime_dir = self.root.join("runtime");
+        fs::create_dir_all(&runtime_dir)?;
+        // Multiple explicit fetches can finish model preparation concurrently.
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(runtime_dir.join("install.lock"))?;
+        lock.lock()?;
+        let target = runtime_dir.join(asset);
         let library_path = target.join("lib").join(library);
         if library_path.exists() {
             return Ok(library_path);
@@ -271,8 +284,22 @@ impl ModelStore {
             .join(format!("{}.json", reference.revision))
     }
 
+    /// Search may only read already installed files. Only explicit preparation
+    /// can fetch missing metadata or blobs.
+    pub fn local(&self, reference: &ModelRef) -> Result<ModelFiles> {
+        let reference = ModelRef::new(reference.model.clone(), reference.revision.clone())?;
+        let record = self.record(&reference);
+        let bytes = fs::read(&record).with_context(|| format!(
+            "cannot use local model {}@{}. Install the full den archive or run `den model fetch --revision {}` with the same data directory",
+            reference.model, reference.revision, reference.revision
+        ))?;
+        let manifest = serde_json::from_slice(&bytes).context("invalid model manifest")?;
+        self.resolve_files(reference, &manifest, false)
+    }
+
     pub fn ensure(&self, reference: &ModelRef) -> Result<ModelFiles> {
         let reference = ModelRef::new(reference.model.clone(), reference.revision.clone())?;
+        let record = self.record(&reference);
         let lock_dir = self.root.join("models/locks").join(&reference.model);
         fs::create_dir_all(&lock_dir)?;
         let lock = File::options()
@@ -282,14 +309,11 @@ impl ModelStore {
             .write(true)
             .open(lock_dir.join(format!("{}.lock", reference.revision)))?;
         lock.lock()?;
-        let record = self.record(&reference);
         let repo = Repo::with_revision(
             reference.model.clone(),
             RepoType::Model,
             reference.revision.clone(),
         );
-        let cache = Cache::new(self.hub());
-        let cached = cache.repo(repo.clone());
         let manifest = match fs::read(&record) {
             Ok(bytes) => {
                 serde_json::from_slice::<Manifest>(&bytes).context("invalid model manifest")?
@@ -340,6 +364,17 @@ impl ModelStore {
             }
             Err(error) => return Err(error.into()),
         };
+        let files = self.resolve_files(reference, &manifest, true)?;
+        atomic_json(&record, &manifest)?;
+        Ok(files)
+    }
+
+    fn resolve_files(
+        &self,
+        reference: ModelRef,
+        manifest: &Manifest,
+        download: bool,
+    ) -> Result<ModelFiles> {
         ensure!(
             manifest.schema == 1 && manifest.reference == reference,
             "manifest identity mismatch"
@@ -351,18 +386,24 @@ impl ModelStore {
                     .all(|name| manifest.files.iter().any(|file| file.filename == *name)),
             "unexpected model file set"
         );
-        let api = self.api()?;
+        let repo = Repo::with_revision(
+            reference.model.clone(),
+            RepoType::Model,
+            reference.revision.clone(),
+        );
+        let cached = Cache::new(self.hub()).repo(repo.clone());
         let mut paths = Vec::new();
         for artifact in &manifest.files {
             ensure!(safe_relative(&artifact.filename), "invalid artifact path");
             let path = match cached.get(&artifact.filename) {
                 Some(path) => path,
                 None => {
+                    ensure!(download, "missing cached {}. Run `den model fetch --revision {}` with the same data directory", artifact.filename, reference.revision);
                     eprintln!(
                         "Downloading {}@{} {} ({} bytes)",
                         reference.model, reference.revision, artifact.filename, artifact.size
                     );
-                    api.repo(repo.clone()).get(&artifact.filename)?
+                    self.api()?.repo(repo.clone()).get(&artifact.filename)?
                 }
             };
             verify(&path, artifact).with_context(|| {
@@ -373,7 +414,6 @@ impl ModelStore {
             })?;
             paths.push((artifact.filename.as_str(), path));
         }
-        atomic_json(&record, &manifest)?;
         Ok(ModelFiles {
             reference,
             model: paths
@@ -455,11 +495,15 @@ fn runtime_asset_for(target: &str) -> Result<(&'static str, &'static str, &'stat
 }
 
 fn verify(path: &Path, artifact: &Artifact) -> Result<()> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     ensure!(
         file.metadata()?.len() == artifact.size,
         "file length mismatch"
     );
+    verify_hash(file, &artifact.sha256)
+}
+
+fn verify_hash(mut file: File, expected: &str) -> Result<()> {
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -470,7 +514,7 @@ fn verify(path: &Path, artifact: &Artifact) -> Result<()> {
         digest.update(&buffer[..read]);
     }
     ensure!(
-        format!("{:x}", digest.finalize()) == artifact.sha256,
+        format!("{:x}", digest.finalize()) == expected,
         "SHA-256 mismatch"
     );
     Ok(())
@@ -666,8 +710,10 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), 5);
         assert_eq!(results[0].model, results[1].model);
         let store = ModelStore::new(Some(dir.path())).unwrap();
+        store.local(&reference).unwrap();
         store.ensure(&reference).unwrap();
         fs::write(&results[0].model, b"corrupt model bytes!").unwrap();
+        assert!(store.local(&reference).is_err());
         assert!(store.ensure(&reference).is_err());
     }
 }

@@ -46,7 +46,9 @@ jobs:
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: |
           archive="den-${GITHUB_REF_NAME}-${{ matrix.asset }}.tar.gz"
-          COPYFILE_DISABLE=1 tar -czf "$archive" -C target/${{ matrix.target }}/release den
+          cargo run --locked --release --target ${{ matrix.target }} --example release_bundle -- \
+            target/${{ matrix.target }}/release/den target/package
+          (cd target/package && COPYFILE_DISABLE=1 tar -czf "../../$archive" den den-assets-*)
           sh tests/install.sh "$archive" "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4
         with:
