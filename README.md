@@ -14,55 +14,11 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
-## Upgrading to the single-file build
-
-The executable includes the encoder and tokenizer. Copy just `den` or
-`den.exe` to a machine with Git. Search works offline on first use.
-
-The first search replaces an incompatible running worker and rebuilds an
-incompatible index once. Chunk settings are preserved. On Windows stop
-active workers before replacing the executable. Workers too old to reply to
-a status probe also need a manual `den daemon stop`.
-
-This build retires `den model fetch`, `den model list`, `--data-dir` and
-`--runtime`. All worktrees use the embedded model, including those with an
-older project pin. Old asset directories, user caches and `.den/model.json`
-are left untouched for rollback. Keep the old version if you need its pin.
-
-## Upgrading to 0.3.1
-
-Run `den daemon stop` in each active worktree before replacing the binary.
-The new worker upgrades the local SQLite index automatically. Its first
-search checks every selected document once and reuses compatible vectors.
-Later searches can skip unchanged files even after a worker restart.
-
-**Downgrading to 0.3.0** requires rebuilding the local index. Stop the
-worker first and follow the [database downgrade steps](docs/DAEMON.md#incremental-reads)
-before launching the older binary.
-
-If you are upgrading from a version earlier than 0.3.0, also follow the
-hook removal instructions below.
-
-## Upgrading to 0.3.0
-
-Versions below 1.0.0 are beta and do not promise forward compatibility.
-
-**Breaking change.** This version removes `den index` and `den install-hook`.
-Before replacing den, stop any running worker with `den daemon stop` in
-each worktree and remove any calls to `den index` from automation.
-
-Check `git rev-parse --path-format=absolute --git-path hooks` for a
-`pre-commit` hook. If it is the unmodified den script marked
-`# den-managed-pre-commit-v1`, move it aside. For a custom or shared hook,
-remove only the den invocation and preserve the other checks. Leaving the
-old `den index --staged` call in place can block commits after the upgrade.
-Den never edits hooks on upgrade.
-
 ## Install
 
-Each new release archive contains one native executable. Git and the
-normal system libraries are required. No Python, ONNX Runtime, extra
-model files or network access are needed to search.
+Each release archive contains a single executable with the model and
+tokenizer built in. With Git and the usual system libraries installed,
+you can search offline from the first query.
 
 ### Linux and macOS
 
@@ -72,7 +28,6 @@ curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | s
 
 The installer puts the executable in `$HOME/.local/bin`.
 Add that directory to `PATH` when the installer reports it is missing.
-Run the install command again to upgrade den.
 
 ### Windows
 
@@ -93,10 +48,6 @@ Use `-InstallDir` to choose another directory and `-Version vX.Y.Z` to pin a
 [release](https://github.com/onichandame/den/releases) that includes Windows
 assets. If local policy blocks scripts, extract the entire matching
 release ZIP into the same directory.
-
-Before upgrading on Windows, run `den daemon stop` in each repository
-with an active worker so Windows can replace the executable. Then rerun
-the installer.
 
 ## Quick start
 
@@ -163,8 +114,7 @@ The check never starts the worker or downloads model assets.
 Review any Codex command permission requests separately.
 
 The default directory is `~/.codex`. For a custom Codex home, pass
-`--codex-home <directory>` to each command. Run `den codex install`
-again after upgrading to update the skill. To remove the integration
+`--codex-home <directory>` to each command. To remove the integration
 before deleting den, run `den codex uninstall`. This command
 preserves edited skill text and unrelated hooks. See the
 [installation details](docs/SKILL_PLAN.md#sp3--codex-installation)
@@ -195,10 +145,9 @@ Checking status never starts a worker.
 Use `den status --json` for a machine-readable response such as
 `{"status":"ready"}`.
 
-**Unix upgrade note** — `den daemon start` now returns once the background
-worker responds, just as it does on Windows. In scripts or service managers
-that supervise the process, use `den daemon start --foreground`. Stop an
-existing worker before starting a foreground session for diagnostics.
+`den daemon start` returns once the background worker responds. For
+diagnostics or supervision by a service manager, stop any existing worker
+and run `den daemon start --foreground`.
 
 ## Configuration
 
