@@ -1,6 +1,6 @@
 [package]
 name = "den"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2021"
 description = "Local-first semantic search for Git worktrees"
 license = "MIT"
