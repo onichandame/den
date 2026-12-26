@@ -100,10 +100,22 @@ try {
     if (-not [IO.File]::Exists($destination)) {
         [IO.File]::Move($candidate, $destination)
     } elseif ((Get-FileHash -LiteralPath $candidate).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
-        try {
-            [IO.File]::Replace($candidate, $destination, [NullString]::Value)
-        } catch {
-            throw "den: could not replace $destination. Run 'den daemon stop' in each active repository and retry. $_"
+        # Windows can briefly keep either executable open after a process exits.
+        # Retry only sharing and lock violations, without deleting the old binary.
+        for ($attempt = 0; ; $attempt++) {
+            try {
+                [IO.File]::Replace($candidate, $destination, [NullString]::Value)
+                break
+            } catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause -isnot [IO.IOException] -or ($cause.HResult -band 0xffff) -notin 32, 33) {
+                    throw
+                }
+                if ($attempt -ge 20) {
+                    throw "den: could not replace $destination. Run 'den daemon stop' in each active repository and retry. $_"
+                }
+                Start-Sleep -Milliseconds 250
+            }
         }
     }
     Write-Output "Installed den $Version at $destination"

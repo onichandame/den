@@ -59,7 +59,23 @@ try {
 
     $hash = (Get-FileHash -LiteralPath $exe).Hash
     Set-Content -LiteralPath $exe -Value 'old binary'
-    & $installer -InstallDir $bin -Version $Version
+    # Allow hashing but deny replacement until the installer retries. Scope
+    # the sleep override to this upgrade so the test needs no timing race.
+    & {
+        $held = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
+        function Start-Sleep {
+            param([int]$Milliseconds)
+            $held.Dispose()
+            Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+        }
+        try {
+            & $installer -InstallDir $bin -Version $Version
+            if ($held.CanRead) { throw 'Expected the installer to retry a sharing violation' }
+        } finally {
+            $held.Dispose()
+        }
+    }
+    if ((Get-FileHash -LiteralPath $exe).Hash -ne $hash) { throw 'Upgrade after a file lock failed' }
     & $installer -InstallDir $bin -Version $Version
     if ($requests.latest -ne 1 -or (Get-FileHash -LiteralPath $exe).Hash -ne $hash) {
         throw 'Pinned upgrade or reinstall failed'
