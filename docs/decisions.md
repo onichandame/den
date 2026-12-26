@@ -1,31 +1,33 @@
 # den Decisions
 
-This file is deliberately ordinary Markdown. It has no required frontmatter;
-den must be able to index and retrieve it as an existing document.
+For current behavior, see [worktree refresh](#d-018-on-demand-indexing-and-embedding-reuse),
+[the embedded encoder](#d-022-embed-one-encoder-in-the-executable) and
+[output modes](../README.md#reading-search-results). Retired decisions keep
+their numbers so older references remain traceable.
 
 ## D-001: Git is authoritative
 
-Git-tracked source documents are the canonical knowledge source. The semantic
-index is a local, rebuildable derivative and is never committed.
+Saved files in the current Git worktree are the source of truth, including
+eligible untracked drafts. The local index under `.den/` is rebuildable.
+Never commit it.
 
 ## D-002: Tracking uses a Git attribute
 
-The repository owner selects knowledge files with a den-specific Git attribute
-similar to `.gitattributes`. The rule answers only whether a path is indexed.
-It does not require document metadata or impose a document taxonomy.
+Use Git's resolution of `den-knowledge` in [.gitattributes](../.gitattributes)
+to select files. Existing documents need no frontmatter, IDs or review dates.
+Selection says nothing about authority or freshness.
 
-## D-003: The commit hook indexes staged content
+## D-003: Retired pre-commit indexing
 
-The pre-commit integration must read the exact staged blob for each selected
-path. It must not index unstaged worktree edits. A failed index update blocks
-the commit; repeated updates for the same staged tree are idempotent.
+The pre-commit integration was removed in 0.3.0. Search reads the saved
+worktree file and leaves the staged blob untouched. A failed refresh
+cannot block a Git commit. See [D-018](#d-018-on-demand-indexing-and-embedding-reuse).
 
 ## D-004: CLI flags are the configuration interface
 
-The first version exposes configuration through explicit command-line flags.
-It does not parse application configuration from environment variables. D-009
-adds the standard XDG storage location as a scoped exception, overridable by a
-CLI flag. Manual CLI commands and the pre-commit hook use the same executable.
+Use explicit command-line flags for den configuration. There is no
+application configuration through environment variables. D-014 covers
+the terminal's standard color convention.
 
 ## D-005: Human judgment controls document lifecycle
 
@@ -40,7 +42,7 @@ The den implementation must verify its own document workflow using this file:
 - no metadata is required to index it;
 - the den tracking rule can select it;
 - search returns its path and relevant line context;
-- staged indexing uses the staged version.
+- search sees an edit saved after staging and leaves the staged blob intact.
 
 This requirement exists so the tool's design cannot drift away from the
 workflow it is meant to support.
@@ -53,56 +55,34 @@ agents already have tools to inspect and edit files.
 
 ## D-008: Evaluate Bekko with ONNX Runtime
 
-The first embedding prototype uses `hotchpotch/bekko-embedding-v1-a8m`
-with ONNX Runtime through the Rust `ort` binding. This is a feasibility
-experiment, not final approval of the model or distribution format.
+The [ONNX experiment](BEKKO_EXPERIMENT.md) established that Bekko can
+run locally. It remains an optional comparison tool. The shipped CLI
+uses Candle (D-022).
 
-Keep model files outside Git. D-009 defines runtime downloads; explicit local
-model/tokenizer overrides remain available in the prototype. Supply the runtime
-path through a CLI flag. Encode raw text without query/document prefixes. Apply
-attention-mask mean pooling, optional Matryoshka truncation, then L2
-normalization.
+## D-009: Retired runtime downloads and project model pins
 
-The original sub-100-MB distribution objective remains unresolved: the
-author-recommended ONNX model alone exceeds that limit. Report measured asset
-sizes and actual retrieval behavior rather than assuming compliance.
-
-## D-009: Pin model revisions and retain downloaded assets
-
-Resolve the model repository's current Hugging Face commit on first use and
-record its full SHA with the model name in `.den/model.json`. This pin refers
-to the model, independently of the `hf-hub` crate version. Do not silently
-follow remote updates. An explicit revision may replace the project pin.
-
-Store downloaded assets under the user's persistent XDG data directory, with
-`--data-dir` as an explicit override. These are retained application data, not
-evictable cache. Project state must not contain machine-specific model paths.
-Verify complete downloads before publishing references. See `MODEL_STORAGE.md`.
+D-022 moved revision selection to build time. Search ignores legacy
+`.den/model.json` files and user model stores. See [upgrades](MODEL_STORAGE.md#upgrades).
 
 ## D-010: SQLx and library-backed indexing
 
-`den index` manages `.den/index.sqlite` through SQLx migrations and loads the
-statically linked sqlite-vec extension on every connection. The index stores
-vectors and source references, not source text. `text-splitter` uses the pinned
-Bekko tokenizer for token budgets; Markdown, code, and text routes are selected
-by filename type, with compiled Tree-sitter grammars for supported languages.
+The worker opens `.den/index.sqlite` through SQLx migrations and loads
+the statically linked sqlite-vec extension on every connection. SQLite
+stores vectors, hashes and source coordinates. Read excerpts from the
+verified document bytes.
 
-Indexing freezes the selected worktree or staged Git snapshot before chunking,
-revalidates it before commit, and publishes changes in one transaction. A
-failed encode or changed source leaves the prior index queryable. Progress is
-interactive for humans and disabled for JSON output.
+Use `text-splitter` with the embedded tokenizer for token budgets and
+Tree-sitter for supported code languages. Publish changes in one transaction
+after encoding succeeds. D-019 covers concurrent edits and deferred reads.
 
 ## D-011: Search ranks files and groups matching passages
 
-Chunk embeddings remain the retrieval unit, but result limits count files.
-A file ranks by its best valid chunk distance, never the sum of its hits.
-The default is ten files and up to three passages per file. Select passages
-by relevance, merge overlapping or touching byte ranges, and display them in
-source order with exact positions and hashes. Do not include text across gaps.
-JSON and terminal output use the same grouping. Expand candidate retrieval
-when filtering or repeated files leave too few results; warn if the 4096-hit
-ceiling prevents filling the requested file count. Search is semantic only;
-lexical and hybrid placeholders are not exposed.
+Rank each file by its best valid chunk distance so repeated hits cannot
+inflate its rank. Count files toward the result limit. Select passages by
+relevance and merge overlapping or touching byte ranges without filling
+gaps. Expand candidate retrieval when filtering or repeated files leave
+too few results. Report incomplete coverage at the 4,096-candidate limit.
+Ranking is semantic. D-013 and D-015 specify output order and limits.
 
 ## D-012: Markdown headings provide optional search context
 
@@ -115,9 +95,8 @@ notices into excerpts. No database migration or index rebuild is needed.
 
 ## D-013: Text previews and JSON evidence
 
-The text defaults and display order in D-011 change for interactive and piped
-text output. Show up to five files and one preview per file. Explicit limits
-take precedence. Present multiple previews strongest first, with a title,
+Default text output shows up to five files and one preview per file.
+Explicit limits take precedence. Present multiple previews strongest first, with a title,
 source path and first displayed line, section context and up to four body
 lines. Keep distances and storage details in JSON.
 
@@ -126,7 +105,7 @@ A lower-ranked neighbor can otherwise move the beginning of an excerpt away
 from the match. Within that chunk prefer the section with the most query
 word overlap, breaking ties by source order. File ranking remains semantic.
 
-JSON retains D-011's defaults of ten files and three passages, complete merged
+JSON defaults to ten files and three passages per file. Return complete merged
 text in source order, distances, hashes and exact locations. Both formats
 validate source hashes before extracting any text. The existing index works
 with either output format.
@@ -175,14 +154,10 @@ for full, debug and JSON output. No reindexing is needed.
 In compact terminal output, shorten long paths to keep titles and line
 numbers visible. Use the full path for OSC 8 links and piped output.
 
-## D-017: Git line ending conversion
+## D-017: Retired staged line ending conversion
 
-For text files that Git normalizes to LF on staging, a CRLF checkout
-is valid if removing the extra carriage returns reproduces the indexed
-file hash. Verify chunk hashes and interpret JSON byte offsets in that
-LF representation. Worktree indexing and files marked `-text` require
-byte-for-byte matches. Refresh the conversion rule even when a change
-to Git attributes leaves the file contents and vectors unchanged.
+Under D-018, byte offsets and hashes always refer to the saved worktree
+bytes, including CRLF, even when Git normalizes the staged file to LF.
 
 ## D-018: On-demand indexing and embedding reuse
 
@@ -196,11 +171,8 @@ to untracked paths that pass Git's standard ignore rules. Never stage a
 draft. An edit to an already staged file is searchable immediately. The
 worktree bytes, including CRLF, determine hashes and positions.
 
-This replaces the staged indexing and hook requirements in D-003, D-006,
-D-010 and D-017. Retain atomic publication and verify that search leaves
-staged blobs untouched. Version 0.3.0 removes `den index` and
-`den install-hook`. See the [upgrade instructions](../README.md#upgrading-to-030)
-and [maintenance roadmap](DOCUMENT_MAINTENANCE.md#on-demand-indexing).
+Version 0.3.0 removed `den index` and `den install-hook`. See the
+[legacy hook cleanup instructions](DOCUMENT_MAINTENANCE.md#on-demand-indexing).
 
 ## D-019: Single-pass refresh and deferred document reads
 
@@ -218,33 +190,23 @@ read verified against the indexed hash. Keep source coordinates tied to
 the returned bytes. See [incremental reads](DAEMON.md#incremental-reads)
 for timestamp assumptions and recovery.
 
-## D-020: Ship offline search assets with den
+## D-020: Offline search
 
-**Accepted for 0.3.2.** Distribute the pinned Bekko weights, tokenizer
-and platform ONNX Runtime with the executable in each release archive.
-Verify them and use them in place. This supersedes first-use downloads
-in D-008 and D-009 and accepts a compressed distribution above 100 MB.
+Since 0.3.2, complete releases can search offline from the first query.
+D-022 replaced the separate model and runtime files with one executable.
 
-Search and worker startup only read local assets. Honor the full project
-revision even if it differs from the bundle. Preserve explicit model
-fetches and the persistent store for other revisions and source builds.
-See [model storage](MODEL_STORAGE.md) for release preparation.
+## D-021: Quantize the Bekko token table
 
-## D-021: Quantize the bundled Bekko token table
-
-**Accepted for 0.3.4.** Use signed INT4 weights in groups of 32 for the
-default offline bundle.
-Keep the transformer layers, tokenizer and 384-dimensional output unchanged.
-Perform the conversion at packaging time and verify the derived model
-before shipping and loading it. See the [candidate results](EMBEDDING_CANDIDATES.md).
-
-Keep the full upstream commit in the project pin. Include the actual
-ONNX file digest in the index fingerprint so switching weights at the
-same revision rebuilds the vectors on the next search by the new worker.
+Use signed INT4 weights in groups of 32. This reduced download size
+while retaining the tokenizer, transformer layers and 384-dimensional
+output. Larger groups scored lower on SciFact in the
+[candidate study](EMBEDDING_CANDIDATES.md#decision). Include the actual
+weight digest in the index fingerprint to prevent reuse across conversions
+of the same upstream revision.
 
 ## D-022: Embed one encoder in the executable
 
-Select one Bekko revision at build time. Embed its compressed INT4
+Since 0.3.5, pin one full Bekko commit at build time. Embed its compressed INT4
 weights, tokenizer and notice with the Candle CPU implementation.
 This supersedes the writable model store and project pins in D-009
 and the adjacent runtime and model directory in D-020. Keep the

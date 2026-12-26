@@ -31,9 +31,18 @@ The build host reads the exact ONNX export, quantizes the token table in
 groups of 32, and packs the scales, rotary frequencies, normalization
 vectors and linear projections into a fixed layout. The 92,124,800 bytes
 must match the [manifest](../src/models/manifest.rs) before Zstandard
-compression. The tokenizer is embedded without changes. A debug build
-uses faster compression. Both produce the same decoded assets. The
-worker verifies their lengths and digests in memory before inference.
+compression. The build also compresses the original tokenizer. Debug
+builds use faster compression settings. Both profiles produce the same
+decoded assets. The worker verifies their lengths and digests in memory
+before inference.
+
+## Runtime encoding
+
+The [worker](../src/worker/server.rs) embeds raw queries and document
+chunks with the same [Candle CPU encoder](../src/embedding.rs). It adds
+no query or document prefix. The 512-token limit includes special tokens.
+Attention-mask mean pooling followed by L2 normalization produces 384
+dimensions. The optional ONNX example has its own experimental settings.
 
 ## Upgrades
 
@@ -47,8 +56,10 @@ Search and daemon start negotiate compatibility with any existing worker.
 The [daemon](DAEMON.md) gracefully retires a responsive incompatible
 worker. An old worker without a working status probe needs an explicit
 `den daemon stop`. Rebuilding the index preserves the chunk settings.
-Encoder, tokenizer, dimensions, pooling and chunking changes invalidate
-old vectors. Changes in compression or CLI version alone do not.
+The [index fingerprint](../src/index.rs) covers the model revision,
+decoded weight and tokenizer digests, encoding contract, splitter and
+chunk settings. A change to this fingerprint invalidates old vectors.
+Changing compression or the CLI version alone leaves it intact.
 
 ## Changing the encoder
 

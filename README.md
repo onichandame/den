@@ -54,6 +54,7 @@ release ZIP into the same directory.
 Mark knowledge files with the `den-knowledge` Git attribute in `.gitattributes`:
 
 ```gitattributes
+/README.md den-knowledge
 AGENTS.md den-knowledge
 docs/*.md den-knowledge
 ```
@@ -93,8 +94,7 @@ place, save that document again with a fresh timestamp before searching.
 ## Optional Codex integration
 
 The `den` binary includes the [search skill](skills/den/SKILL.md).
-Installing den leaves Codex settings untouched. To enable the skill and
-startup hint for your account, put den on PATH and run
+To opt in to the skill and startup hint, put den on PATH and run
 
 ```sh
 den codex install
@@ -113,11 +113,19 @@ excludes project filenames and document text.
 The check never starts the worker or downloads model assets.
 Review any Codex command permission requests separately.
 
+Once enabled, the [CLI installers](#install) automatically refresh the
+managed skill and hook when upgrading den. They skip homes without a den
+installation receipt. If you replace the binary manually, run
+`den codex install` again.
+
 The default directory is `~/.codex`. For a custom Codex home, pass
-`--codex-home <directory>` to each command. To remove the integration
-before deleting den, run `den codex uninstall`. This command
+`--codex-home <directory>` to `den codex` and `install.sh`.
+On Windows, use `-CodexHome <directory>` with `install.ps1`.
+
+To remove the integration before deleting den, run `den codex uninstall`.
+This command
 preserves edited skill text and unrelated hooks. See the
-[installation details](docs/SKILL_PLAN.md#sp3--codex-installation)
+[installation details](docs/CODEX.md#installation-and-recovery)
 for ownership checks and recovery.
 
 The `codex` Cargo feature is enabled by default. To build den with

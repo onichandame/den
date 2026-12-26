@@ -58,7 +58,7 @@ python3 tests/release_size.py --verify target/size-v0.3.2/*.tar.gz target/size-v
 
 For local experiments, build a control and a candidate on the same runner
 with the same Rust toolchain, target, features and archiver. Use the
-[release staging process](MODEL_STORAGE.md#offline-releases) and native
+[build instructions](MODEL_STORAGE.md#preparing-a-build) and native
 [tar](../.github/workflows/release.yml) or [ZIP](../.github/workflows/windows.yml)
 recipe. Change one factor per comparison. Record both deltas against the
 published target and compare the two local builds to isolate the change.
@@ -75,7 +75,7 @@ accounts for 80.7–84.8% of the download. Its 130,099,079 bytes include
 On Linux ARM64 the table alone accounts for about 91.27 MB compressed,
 or 71.3% of the full download. Only about 14.78 MB of compressed model
 data lies outside this table. Quantizing the FLOAT tensors alone cannot
-bring the current package under 100 MB with everything else held fixed.
+bring the v0.3.2 package under 100 MB with everything else held fixed.
 
 Reproduce the table measurement with optional Python package `onnx==1.24.0`.
 The size benchmark itself has no ONNX dependency.

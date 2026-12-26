@@ -3,6 +3,14 @@ set -eu
 repo="${DEN_REPO:-onichandame/den}"
 install_dir="${DEN_INSTALL_DIR:-$HOME/.local/bin}"
 version="${DEN_VERSION:-}"
+codex_home="${HOME:+$HOME/.codex}"
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -ne 2 ] || [ "$1" != --codex-home ] || [ -z "$2" ]; then
+    echo "Usage: sh install.sh [--codex-home DIRECTORY]" >&2
+    exit 1
+  fi
+  codex_home=$2
+fi
 os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m)
 case "$os/$arch" in
   linux/x86_64) target="linux-x86_64";; linux/aarch64|linux/arm64) target="linux-aarch64";;
@@ -28,8 +36,16 @@ has_bundle() {
 has_embedded_model() {
   "$1" --help 2>/dev/null | grep -q '^Embedded encoder'
 }
+update_codex() {
+  # A standalone skill is not an opt-in. Let den validate its receipt and files.
+  [ -n "$codex_home" ] && [ -f "$codex_home/skills/den/.install.json" ] || return 0
+  if ! "$install_dir/den" codex install --codex-home "$codex_home"; then
+    echo "den: CLI installed, but Codex update failed. Resolve the error above and rerun the installer." >&2
+  fi
+}
 if matches_version "$install_dir/den" && { has_embedded_model "$install_dir/den" || has_bundle "$install_dir/den"; }; then
   echo "den $version is already installed"
+  update_codex
   exit 0
 fi
 
@@ -73,3 +89,4 @@ fi
 mv -f "$tmp/den" "$install_dir/den"
 echo "Installed den $version at $install_dir/den"
 case ":${PATH:-}:" in *:"$install_dir":*) ;; *) echo "Add $install_dir to PATH.";; esac
+update_codex

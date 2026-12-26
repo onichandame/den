@@ -71,10 +71,9 @@ remain in den.
 These are estimates for a **bundled default model only**. The binaries
 omit ORT initialization and runtime management paths. The archives omit
 ORT notices and do not yet include a final dependency notice audit.
-Shipping would require a versioned weight format, validation of malformed
-inputs, index compatibility tests, and a plan for [other revision pins and
-runtime overrides](MODEL_STORAGE.md). Bundling the full ORT library as a
-fallback would consume nearly all of Candle's savings.
+The prototypes left weight validation and index compatibility to the
+[integrated build](#integrated-build). Supporting the full ORT library as
+a fallback would have consumed nearly all of Candle's savings.
 
 As a separate packaging control, GNU `strip --strip-unneeded` on copies of
 the CLI brought the downloads to 87.46 MB (ORT), 80.71 MB (Candle),
@@ -191,9 +190,8 @@ pin. The earlier SciFact run used the separate-file Candle prototype.
 A second check started the old worker and connected using the new CLI.
 The old worker continued serving its own model until stopped. After
 restart the new worker rebuilt the index using the new weight digest.
-Before shipping, negotiate model and protocol compatibility at connection
-time. Identify the index by the actual model, tokenizer, preprocessing,
-pooling and vector dimensions so unrelated CLI updates can reuse it.
+This led to separate checks for worker compatibility on connection and
+vector compatibility on index refresh.
 
 This prototype is limited to one fixed artifact. The weight reader still
 assumes known offsets and the CLI lacks migration handling for legacy pins.

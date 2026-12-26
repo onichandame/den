@@ -25,14 +25,51 @@ ARCHIVE="$tmp/no-download" sh "$installer"
 [ ! -e "$HOME/.codex" ]
 
 export PATH="$DEN_INSTALL_DIR:$PATH"
+# Simulate a managed older release, then force an actual binary replacement.
+den codex install
+skill="$HOME/.codex/skills/den/SKILL.md"
+receipt="$HOME/.codex/skills/den/.install.json"
+cp "$skill" "$tmp/expected"
+printf 'old skill' > "$skill"
+# SHA-256 of the exact bytes above, without a trailing newline.
+sed 's/"skill_sha256": "[^"]*"/"skill_sha256": "752eed612c883c85bc85f388e32f56af763eda7561a9f58bcd86cb7449034fb3"/' "$receipt" > "$tmp/old"
+mv "$tmp/old" "$receipt"
+den codex status | grep -q 'update available'
+chmod -x "$DEN_INSTALL_DIR/den"
+if ARCHIVE="$tmp/no-download" sh "$installer" 2>"$tmp/error"; then
+  echo "Expected a failed download" >&2
+  exit 1
+fi
+[ "$(cat "$skill")" = 'old skill' ]
+sh "$installer"
+cmp "$skill" "$tmp/expected"
+den codex status | grep -q 'Skill: installed'
+[ "$(grep -c ' codex session-start' "$HOME/.codex/hooks.json")" -eq 1 ]
+
+# An update conflict must leave both the edit and the upgraded CLI usable.
+printf 'local edit' > "$skill"
+chmod -x "$DEN_INSTALL_DIR/den"
+sh "$installer" 2>"$tmp/warning"
+grep -q 'Codex update failed' "$tmp/warning"
+[ "$(cat "$skill")" = 'local edit' ]
+[ "$(den --version)" = "den ${DEN_VERSION#v}" ]
+den codex uninstall
+ARCHIVE="$tmp/no-download" sh "$installer"
+[ "$(cat "$skill")" = 'local edit' ]
+[ ! -e "$receipt" ]
+[ ! -e "$HOME/.codex/hooks.json" ]
+mv "$HOME/.codex" "$tmp/uninstalled"
+
 home="$tmp/codex home"
 den codex install --codex-home "$home"
 [ -f "$home/skills/den/SKILL.md" ]
 
 # A moved binary must replace its old registration and leave a single hook.
 mv "$DEN_INSTALL_DIR" "$tmp/new bin"
-export PATH="$tmp/new bin:$PATH"
-den codex install --codex-home "$home"
+export DEN_INSTALL_DIR="$tmp/new bin" PATH="$tmp/new bin:$PATH"
+rm "$home/skills/den/SKILL.md"
+ARCHIVE="$tmp/no-download" sh "$installer" --codex-home "$home"
+cmp "$home/skills/den/SKILL.md" "$tmp/expected"
 den codex status --codex-home "$home"
 
 # A moved installation must work on first use without any user data.

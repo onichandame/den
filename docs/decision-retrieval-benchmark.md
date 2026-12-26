@@ -1,10 +1,47 @@
-# D-008: Project-local retrieval benchmark
+# Project-local retrieval benchmark
 
-Date: 2026-10-20
+Originally proposed on 2026-10-20.
 
 The [v0.3.2 quality baseline](RETRIEVAL_QUALITY.md) implements the fixed
 passage, product and public SciFact evaluations with a BM25 control.
 Hybrid retrieval remains a future comparison.
+
+## Caller-side query rewrites
+
+Use the [skill's retry guidance](../skills/den/SKILL.md#retry-only-the-missing-part)
+when searching. To isolate the effect of wording, run the same hand-written
+queries against a disposable copy of the current worktree's selected documents.
+This exercise is separate from the pinned release comparison.
+
+```sh
+cargo build --locked --release
+python3 -B tests/test_query_rewrites.py
+python3 -B tests/query_rewrites.py target/release/den --report target/rewrite-evaluation.json
+```
+
+The [runner](../tests/query_rewrites.py) tests each intent with its original
+Chinese question, an English question, an English heading and the English
+question plus project terms. Each call requests five files and one complete
+passage per file. The report includes the exact queries, ranked paths, line
+and byte ranges, matched facts, missing facts and corpus and binary hashes.
+Compare runs only after checking which inputs changed.
+
+In the [fixture](../tests/fixtures/query_rewrites.json), each named fact is
+required. Any listed source excerpt can support that fact. Each reference
+uses `path:quote` and must resolve uniquely, allowing whitespace changes.
+Review stale references and newly surfaced alternatives before comparing
+strategies. Keep questions and labels outside the indexed corpus.
+
+- Hit@1 and Hit@5 count questions with at least one supported fact.
+- Complete@5 counts questions with every required fact across the five
+  returned passages. Opening a file later cannot improve these scores.
+- `recovered_by_retry` lists questions completed by combining the original
+  and one variant, up to ten passages. `lost_if_replaced` lists complete
+  originals that the variant alone would leave incomplete.
+
+The combined score assumes perfect detection of missing facts. These cases
+were used to develop the rewrites. Test actual retry decisions separately
+in [fresh agent sessions](CODEX.md#evaluating-skill-discovery).
 
 ## Context
 
@@ -14,8 +51,9 @@ leaderboards are useful for shortlisting models but do not establish quality
 on den's corpus. Compilation, successful inference, and embedding-vector
 similarity are also insufficient to prove retrieval quality.
 
-The current experimental model route is Bekko with ONNX Runtime. The benchmark
-must remain useful if that model or runtime changes.
+The [embedded Bekko encoder](MODEL_STORAGE.md) uses Candle. Keep the
+benchmark independent of the model and runtime so the same evidence
+can be evaluated across builds.
 
 ## Decision
 
@@ -37,8 +75,8 @@ data, not required metadata on source documents and not an indexing filter.
 Prefer questions from actual user and agent work. Candidate questions already
 supported by den's decisions include:
 
-- Does pre-commit indexing read staged blobs or worktree files?
-- What happens when an index update fails during a commit?
+- Which version does search read after a staged document is edited again?
+- What happens when a refresh fails during search?
 - Does indexing an existing document require frontmatter?
 - Can den configuration come from environment variables?
 - Who decides whether a document is obsolete or contradictory?
@@ -148,17 +186,16 @@ Output-dimension reduction likewise requires reevaluation.
 ## Reproducibility and regression use
 
 Keep benchmark questions, evidence judgments, and configuration versioned in
-Git when the executable benchmark is implemented. Record the source revision,
+Git alongside the [runner](../tests/retrieval_quality.py). Record the source revision,
 candidate paths, chunking rules, model revision/artifact identity, runtime
 version, CLI settings, and relevance-judgment version for each run.
 
-Do not claim that tracking-rule resolution, staged indexing, search, or hook
-blocking passed merely because an embedding probe succeeded. Those Git
-integration properties require their own behavioral tests.
+Verify path selection, draft discovery, search and preservation of staged
+blobs with the [worker tests](DAEMON.md#verification). An embedding probe
+alone cannot exercise these Git behaviors.
 
-The benchmark should become a repeatable regression tool. This decision does
-not require a full model benchmark on every commit, introduce automatic
-document audits, or authorize changes to other repositories.
+Use the benchmark for repeatable regression checks when the retrieval
+pipeline changes. A full model benchmark is optional on ordinary commits.
 
 ## Reference implementations and reading
 

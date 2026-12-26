@@ -69,6 +69,11 @@ comparison, and platform-specific packaging and memory measurements.
 
 ## Measured results: 2026-10-20
 
+These results used the decision text and queries of the original experiment.
+The live smoke test now asks about the retirement of pre-commit indexing.
+The mixed corpus included the former handoff document. For a fixed
+comparison across builds, use the [pinned quality baseline](RETRIEVAL_QUALITY.md).
+
 Linux ARM64, release build, CPU only, one inference thread, 384 dimensions,
 512-token maximum, eight fixed queries (six Chinese and two English), five
 repeated query passes. The downloaded ONNX SHA-256 matches the model
@@ -107,7 +112,7 @@ The runtime also relies on platform system libraries. The model is not
 embedded into the executable. This experiment establishes that Rust/ORT
 inference works locally, not that sub-100-MB distribution is possible.
 
-Raw reports remain in ignored `.den/reports/bekko.json` and
+The original experiment wrote local reports to ignored `.den/reports/bekko.json` and
 `.den/reports/bekko-mixed.json`. No large model assets enter Git.
 
 ## Sources
@@ -115,4 +120,5 @@ Raw reports remain in ignored `.den/reports/bekko.json` and
 - Model card and pooling config: Hugging Face model repository above.
 - ONNX Runtime: `microsoft/onnxruntime`, official 1.22.0 Linux ARM64 release.
 - Rust binding: `pykeio/ort`, pinned `2.0.0-rc.10`.
-- Tokenizer implementation: Hugging Face `tokenizers`, Rust `0.22` series.
+- Original tokenizer implementation: Hugging Face `tokenizers`, Rust `0.22` series.
+  See [Cargo.toml](../Cargo.toml) for current dependency versions.

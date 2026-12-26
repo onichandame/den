@@ -1,0 +1,288 @@
+[
+  {
+    "id": "draft",
+    "original": "刚写的文档还没 git add，能搜到吗？",
+    "english": "Can search find a new untracked draft before git add?",
+    "title": "Searching new untracked drafts before git add",
+    "terms": "Git staging untracked files",
+    "evidence": {
+      "before staging": [
+        "README.md:including selected drafts before `git add`",
+        "docs/DOCUMENT_MAINTENANCE.md:An eligible draft is searchable before `git add`",
+        "docs/decisions.md:Saved files in the current Git worktree are the source of truth, including eligible untracked drafts",
+        "AGENTS.md:Include untracked drafts selected by `den-knowledge`",
+        "skills/den/SKILL.md:This includes eligible untracked drafts"
+      ]
+    }
+  },
+  {
+    "id": "staging",
+    "original": "文件暂存后又改了，搜索读哪个版本？",
+    "english": "Which version does search read after saving edits to a staged file?",
+    "title": "Search source after saving edits to a staged file",
+    "terms": "Git index worktree unstaged edits",
+    "evidence": {
+      "saved version": [
+        "docs/DOCUMENT_MAINTENANCE.md:search sees 30 and leaves 20 staged",
+        "docs/decisions.md:Search reads the saved worktree file and leaves the staged blob untouched",
+        "docs/decisions.md:search sees an edit saved after staging",
+        "docs/decisions.md:An edit to an already staged file is searchable immediately",
+        "skills/den/SKILL.md:edits made after staging",
+        "AGENTS.md:an unstaged edit is searchable even when a different blob is staged",
+        "README.md:Den reads saved edits without staging anything"
+      ]
+    }
+  },
+  {
+    "id": "selection",
+    "original": "怎么指定哪些文档会被索引？",
+    "english": "How do I select documents for indexing?",
+    "title": "Document selection for indexing",
+    "terms": "Git attributes file selection",
+    "evidence": {
+      "selection rule": [
+        "README.md:Mark knowledge files with the `den-knowledge` Git attribute in `.gitattributes`",
+        "docs/decisions.md:Use Git's resolution of `den-knowledge` in [.gitattributes](../.gitattributes) to select files",
+        "docs/decisions.md:Apply `den-knowledge` to tracked paths and to untracked paths",
+        "skills/den/SKILL.md:saved files selected by the `den-knowledge` Git attribute"
+      ]
+    }
+  },
+  {
+    "id": "idle",
+    "original": "后台进程空闲多久会自动退出？",
+    "english": "When does an idle background worker exit?",
+    "title": "Idle background worker exit timeout",
+    "terms": "daemon inactivity timeout",
+    "evidence": {
+      "timeout": [
+        "README.md:The worker exits after 30 minutes of inactivity",
+        "docs/DAEMON.md:The worker exits after 30 idle minutes"
+      ]
+    }
+  },
+  {
+    "id": "offline",
+    "original": "第一次搜索需要联网下载模型吗？",
+    "english": "Does the first search download the model over the network?",
+    "title": "First search model download and network requirements",
+    "terms": "offline release installation",
+    "evidence": {
+      "first use": [
+        "README.md:search offline from the first query",
+        "docs/decisions.md:complete releases can search offline from the first query",
+        "docs/MODEL_STORAGE.md:no model download or file extraction at first search",
+        "AGENTS.md:Search never downloads assets",
+        "skills/den/SKILL.md:Complete releases search offline"
+      ]
+    }
+  },
+  {
+    "id": "discovery",
+    "original": "怎么让 Codex 自动发现 den？",
+    "english": "How does Codex discover den automatically?",
+    "title": "Automatic discovery of den by Codex",
+    "terms": "SessionStart hook integration",
+    "evidence": {
+      "install": [
+        "README.md:den codex install den codex status"
+      ],
+      "activation": [
+        "README.md:Restart Codex and use [`/hooks`](https://learn.chatgpt.com/docs/hooks) to review and trust the new SessionStart command"
+      ]
+    }
+  },
+  {
+    "id": "threads",
+    "original": "如何限制索引时用的 CPU 线程数？",
+    "english": "How do I limit CPU threads during indexing?",
+    "title": "Indexing CPU thread limit",
+    "terms": "parallel indexing threads",
+    "evidence": {
+      "thread limit": [
+        "README.md:den search \"query\" --threads 4",
+        "README.md:Use `--threads 1` for serial indexing"
+      ]
+    }
+  },
+  {
+    "id": "quantization",
+    "original": "为什么用 INT4 量化，分组大小选 32？",
+    "english": "Why use INT4 quantization with group size 32?",
+    "title": "Rationale for INT4 quantization group size 32",
+    "terms": "weight quantization block size",
+    "evidence": {
+      "size": [
+        "docs/decisions.md:Use signed INT4 weights in groups of 32. This reduced download size"
+      ],
+      "quality": [
+        "docs/decisions.md:Larger groups scored lower on SciFact"
+      ]
+    }
+  },
+  {
+    "id": "evaluation",
+    "original": "怎么测试检索结果的质量？",
+    "english": "How do I evaluate retrieval quality?",
+    "title": "Retrieval quality evaluation",
+    "terms": "benchmark metrics",
+    "evidence": {
+      "run": [
+        "docs/RETRIEVAL_QUALITY.md:python3 tests/retrieval_quality.py \"$den_path\" --bm25 --report target/quality/project.json"
+      ],
+      "metric": [
+        "docs/decision-retrieval-benchmark.md:Hit@5: fraction of queries with at least one grade-2 result in the first five",
+        "docs/RETRIEVAL_QUALITY.md:Hit@k and MRR@10 require direct evidence"
+      ]
+    }
+  },
+  {
+    "id": "judgment",
+    "original": "谁来判断文档过期了，该不该删？",
+    "english": "Who decides whether to delete obsolete documents?",
+    "title": "Responsibility for deleting obsolete documents",
+    "terms": "document lifecycle ownership",
+    "evidence": {
+      "decision maker": [
+        "docs/decisions.md:delete documents. The user or agent makes those decisions",
+        "AGENTS.md:safe to delete. Those decisions belong to the user or agent",
+        "docs/decision-retrieval-benchmark.md:Document lifecycle decisions remain with the user or agent"
+      ]
+    }
+  },
+  {
+    "id": "metadata",
+    "original": "旧文档没有元数据可以索引吗？",
+    "english": "Can existing documents be indexed without metadata?",
+    "title": "Indexing existing documents without metadata",
+    "terms": "frontmatter",
+    "evidence": {
+      "requirement": [
+        "AGENTS.md:Do not require frontmatter or metadata",
+        "AGENTS.md:can be indexed without metadata",
+        "docs/decisions.md:Existing documents need no frontmatter",
+        "docs/decisions.md:no metadata is required to index it",
+        "docs/DOCUMENT_MAINTENANCE.md:No frontmatter or background watcher is required"
+      ]
+    }
+  },
+  {
+    "id": "worktrees",
+    "original": "两个工作区会共用同一个后台进程吗？",
+    "english": "Do two Git worktrees share a background worker?",
+    "title": "Background worker sharing across Git worktrees",
+    "terms": "daemon process lifecycle",
+    "evidence": {
+      "worker scope": [
+        "README.md:Each worktree gets a separate background worker",
+        "docs/DAEMON.md:separate local worker and database per Git worktree",
+        "docs/decisions.md:Each Git worktree has its own worker",
+        "AGENTS.md:`den search` starts a per-worktree worker"
+      ]
+    }
+  },
+  {
+    "id": "foreground",
+    "original": "如何在前台启动搜索服务？",
+    "english": "How do I start the search daemon in the foreground?",
+    "title": "Starting the search daemon in the foreground",
+    "terms": "daemon start",
+    "evidence": {
+      "command": [
+        "README.md:den daemon start --foreground",
+        "docs/DAEMON.md:den daemon start --foreground",
+        "AGENTS.md:den daemon start --foreground"
+      ]
+    }
+  },
+  {
+    "id": "status",
+    "original": "查询服务状态会顺便启动它吗？",
+    "english": "Does a status check start the worker?",
+    "title": "Worker startup on status checks",
+    "terms": "den status side effects",
+    "evidence": {
+      "side effect": [
+        "README.md:Checking status never starts a worker",
+        "docs/DAEMON.md:check the running worker without launching one"
+      ]
+    }
+  },
+  {
+    "id": "cache",
+    "original": "缓存最近读取的正文最多占多少内存？",
+    "english": "How much memory can the recent file content cache use?",
+    "title": "Recent file content cache memory limit",
+    "terms": "worker text cache MiB",
+    "evidence": {
+      "capacity": [
+        "README.md:16 MiB of recently requested text",
+        "docs/DAEMON.md:16 MiB of text and 4,096 entries per worker"
+      ]
+    }
+  },
+  {
+    "id": "chunks",
+    "original": "新索引默认分块大小和重叠量是多少？",
+    "english": "What are the default chunk size and overlap for a new index?",
+    "title": "New index default chunk size and overlap",
+    "terms": "chunk tokens overlap defaults",
+    "evidence": {
+      "defaults": [
+        "README.md:`den search --chunk-tokens 240 --overlap 32 \"query\"` uses the defaults for a new index"
+      ]
+    }
+  },
+  {
+    "id": "codex-home",
+    "original": "怎样指定自定义的 Codex 主目录？",
+    "english": "How do I specify a custom Codex home directory?",
+    "title": "Custom Codex home directory configuration",
+    "terms": "Codex installation directory override",
+    "evidence": {
+      "flag": [
+        "README.md:For a custom Codex home, pass `--codex-home <directory>`",
+        "docs/CODEX.md:supply the same path using `--codex-home`",
+        "AGENTS.md:Use `--codex-home <directory>` with a temporary home"
+      ]
+    }
+  },
+  {
+    "id": "uninstall",
+    "original": "卸载集成会保留我手动修改的技能文件吗？",
+    "english": "Does uninstall preserve a manually edited skill file?",
+    "title": "Manually edited skill file preservation on uninstall",
+    "terms": "Codex uninstall SKILL.md",
+    "evidence": {
+      "edits": [
+        "README.md:preserves edited skill text",
+        "docs/CODEX.md:Manual edits block replacement and survive removal"
+      ]
+    }
+  },
+  {
+    "id": "color",
+    "original": "终端输出的颜色和超链接怎么关闭？",
+    "english": "How do I disable terminal colors and hyperlinks?",
+    "title": "Disabling terminal colors and hyperlinks",
+    "terms": "terminal styling output",
+    "evidence": {
+      "switch": [
+        "README.md:Set `NO_COLOR` to suppress colors and hyperlinks",
+        "docs/decisions.md:`NO_COLOR` convention, to control styling and hyperlinks"
+      ]
+    }
+  },
+  {
+    "id": "passages",
+    "original": "如何指定每个文件最多展示多少个片段？",
+    "english": "How do I limit the number of passages per file?",
+    "title": "Passage count limit per file",
+    "terms": "search results passage limit",
+    "evidence": {
+      "flag": [
+        "README.md:`--max-passages` to show more previews per file"
+      ]
+    }
+  }
+]

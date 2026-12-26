@@ -33,6 +33,8 @@ den codex uninstall
 
 The default `codex` feature embeds the skill in den. Only explicit
 `den codex install` and `den codex uninstall` manage user-level Codex files.
+The CLI installers rerun `den codex install` only for a home with a den
+installation receipt. Keep search and session startup read-only for Codex.
 Use `--codex-home <directory>` with a temporary home in tests.
 
 Search refreshes the worktree index on demand. Do not install a hook,
@@ -63,16 +65,20 @@ feature change must be checked against [docs/decisions.md](docs/decisions.md):
 4. an unstaged edit is searchable even when a different blob is staged,
    and search leaves the Git index untouched.
 
-When the search backend exists, add an executable or documented verification
-case for these checks. A passing Rust compile alone does not prove the den
-knowledge workflow works.
+The [worker tests](docs/DAEMON.md#verification) include
+`search_formats_use_the_same_worktree_content` for these checks.
+A passing Rust compile alone does not prove the den knowledge workflow works.
 
 ## Documentation
 
 Keep supporting Markdown documents directly under `docs/`; retain this agent
-entry point at the repository root. Additional references:
+entry point at the repository root. The [selection rules](.gitattributes)
+also include the [user guide](README.md) and [search skill](skills/den/SKILL.md).
+For historical benchmarks, keep the pinned corpus separate from live search.
 
-- [Handoff and overall design](docs/HANDOFF.md)
+- [Design decisions](docs/decisions.md)
+- [Document maintenance and proposals](docs/DOCUMENT_MAINTENANCE.md)
+- [Codex installation and verification](docs/CODEX.md)
 - [Retrieval benchmark design](docs/decision-retrieval-benchmark.md)
 - [Daemon design](docs/DAEMON.md)
 

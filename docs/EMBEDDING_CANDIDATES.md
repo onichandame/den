@@ -1,9 +1,10 @@
 # Smaller offline embeddings for den
 
 This is an experiment against the [v0.3.2 size baseline](RELEASE_SIZE.md)
-and [retrieval baseline](RETRIEVAL_QUALITY.md). Keep the complete model,
-tokenizer and ONNX Runtime in every download. The release build now uses the block-32 variant. The measurements below
-use the v0.3.2 executable to isolate changes to the model and tokenizer.
+and [retrieval baseline](RETRIEVAL_QUALITY.md). The controlled repacks
+kept the v0.3.2 executable and ONNX Runtime fixed while varying the model
+and tokenizer. The [current executable](MODEL_STORAGE.md) retains the
+block-32 quantization and uses Candle.
 
 ## What the sizes mean
 
@@ -18,7 +19,7 @@ The repacks are for measurement only. Release binaries verify asset digests.
 
 ### Same encoder and vocabulary
 
-The current 130.10 MB model already stores its 256,000 × 384 token table
+The v0.3.2 baseline model (130.10 MB) already stores its 256,000 × 384 token table
 as row-scaled INT8. That table accounts for 91.27 MB of compressed data.
 Changing the output vector length leaves all of these weights in the bundle.
 
@@ -126,10 +127,10 @@ archive. Block 128 at 58.08 MB compressed projects to 77–84 MB per archive
 across the six platforms. This projection assumes similar compression.
 Only Linux ARM64 inference and repacking were exercised.
 
-Before shipping, run native offline checks on all supported targets,
-measure latency and memory, and expand cross-language and identifier
-queries. Give a derived artifact its own pin and digest, distinguish it
-in the index configuration and rebuild old vectors. Mixing original
+When comparing new variants, run native offline checks on all supported
+targets, measure latency and memory, and expand cross-language and identifier
+queries. Include the derived weight digest in the index fingerprint and
+rebuild incompatible vectors. Mixing original
 document vectors with quantized queries would invalidate this comparison.
 
 Granite is the most promising replacement on this small sample. It needs
@@ -139,7 +140,7 @@ only 6/9 Chinese queries, with no contextual transformer.
 
 ## Validation of the packaged build
 
-A local Linux ARM64 release build with the new CLI produced an 88,425,579-byte
+A local Linux ARM64 build with the INT4 ONNX model produced an 88,425,579-byte
 archive (−30.89% against published v0.3.2), 172.28 MB unpacked. The executable
 accounts for most of the 0.09 MB difference from the controlled repack.
 With an empty user store and networking disabled, all 300 SciFact rankings

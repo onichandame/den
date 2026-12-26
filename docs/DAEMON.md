@@ -18,8 +18,8 @@ den search --repo PATH "query"
 
 `den search` reuses the current worker or launches one on demand. To start
 one explicitly, run `den daemon start`. On Unix and Windows this command
-returns after a background worker responds. A
-second start reuses a compatible worker, even during a long index update.
+returns after a background worker responds. A second start reuses a
+compatible worker, even during a long index update.
 If a Windows host terminates every process in a job when the parent exits,
 the next client starts a new worker.
 
@@ -34,16 +34,18 @@ index freshness. Use `den status --json` for `{"status":"ready"}` or
 `{"status":"busy"}`. A missing endpoint, invalid response or two-second
 probe timeout returns a nonzero exit code. Model initialization has a
 separate startup deadline. Older workers may lack this probe.
-The internal status reply includes the den version, protocol and encoder identity. Search
-and start recheck a mismatch under the startup lock, gracefully stop the
-incompatible worker and start the embedded encoder. A legacy worker that
-answers status without an identity is incompatible. If the status probe
-itself fails, stop the older worker explicitly. Public status JSON keeps
-its original shape.
+The internal status reply includes the den version, protocol and encoder
+identity. Search and start recheck a mismatch under the startup lock,
+gracefully stop the incompatible worker and launch a new one. A CLI
+version change can replace the worker while preserving compatible vectors.
+A legacy worker that answers status without an identity is incompatible.
+If the status probe itself fails, stop the older worker explicitly. Public
+status JSON keeps its original shape.
 
 Two file locks in `.den` coordinate cold starts. The launching client holds
-`daemon-start.lock` while it waits for readiness. The worker holds
-`daemon.lock` only during initialization. The locks are released by closing
+`daemon-start.lock` until it connects. It takes `daemon.lock` to recheck
+the endpoint and releases it before spawning the worker. The worker
+takes `daemon.lock` for its own initialization. The locks are released by closing
 their handles, so leftover lock files need no manual cleanup. The client
 allows up to ten minutes for a newly started worker to become ready and
 reports an early exit immediately. It retries connections only. A failed
@@ -61,9 +63,10 @@ The private status request contains only `{"method":"status"}`. A search
 request includes the query, limits, path filter, chunk settings and optional
 indexing thread limit. Before retrieval the worker enumerates eligible
 working files and refreshes the local SQLite index.
-Each worker processes searches in queue order. A failed refresh leaves
-the prior index intact. The next search checks the worktree again. No
-timer or file watcher runs between requests.
+Each worker processes searches in queue order. During refresh,
+`.den/index.lock` prevents a second writer from refreshing the same index.
+A failed refresh leaves the prior index intact. The next search checks
+the worktree again. No timer or file watcher runs between requests.
 
 Up to 64 clients can be active at once. Reading a request and writing a
 response each have a 15-second timeout to limit how long a stalled client
@@ -76,8 +79,10 @@ Rayon pool reads and hashes selected files, splits changed documents and
 encodes distinct new chunks. Splitting and inference share one immutable
 tokenizer with padding and truncation disabled. The splitter counts the
 entire input. Inference reserves space for the tokenizer's special tokens,
-truncates each input locally and then applies the model's template. Changing
-the thread budget or chunk size leaves the tokenizer and session in place.
+applies the 512-token limit locally and then adds the special tokens
+within that limit. A long query can be truncated. If a document chunk
+would be truncated, the worker fails the refresh. Changing the thread
+budget or chunk size keeps the tokenizer and model in memory.
 
 Indexing and queries share immutable Candle CPU weights. Each invocation
 owns its activations and expands only the requested INT4 token rows.
@@ -181,6 +186,10 @@ after the bulk update and after the requested idle interval. The default
 idle interval is zero. CPU time excludes the CLI and Git subprocesses.
 
 ### Shared tokenizer
+
+These 2026-12-24 measurements and the earlier parallel trials below
+used ONNX Runtime. For the shipped Candle architecture, see the
+[integrated build measurements](RUNTIME_COST.md#integrated-build).
 
 On 2026-12-24, three runs per build on Linux ARM64 with eight CPU cores
 used the same 370 files, eight indexing threads and one CPU session.

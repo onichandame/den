@@ -2,7 +2,9 @@
 param(
     [string]$Version,
     [ValidateNotNullOrEmpty()]
-    [string]$InstallDir = (Join-Path $HOME '.local\bin')
+    [string]$InstallDir = (Join-Path $HOME '.local\bin'),
+    [ValidateNotNullOrEmpty()]
+    [string]$CodexHome = (Join-Path $HOME '.codex')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,6 +30,7 @@ if ($Version -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
 $asset = "den-$Version-windows-$arch.zip"
 $uri = "https://github.com/$repo/releases/download/$Version/$asset"
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$CodexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CodexHome)
 $destination = Join-Path $InstallDir 'den.exe'
 # Stage on the same volume so a failed download or replacement leaves den intact.
 $stage = Join-Path $InstallDir ('.den-' + [guid]::NewGuid())
@@ -121,6 +124,15 @@ try {
     Write-Output "Installed den $Version at $destination"
     if (($env:PATH -split ';') -notcontains $InstallDir) {
         Write-Output "Add $InstallDir to PATH."
+    }
+    # A standalone skill is not an opt-in. Let den validate its receipt and files.
+    if ([IO.File]::Exists((Join-Path $CodexHome 'skills\den\.install.json'))) {
+        try {
+            & $destination codex install --codex-home $CodexHome
+            if ($LASTEXITCODE -ne 0) { throw "den codex install exited with $LASTEXITCODE" }
+        } catch {
+            Write-Warning "CLI installed, but Codex update failed. Resolve the error and rerun the installer. $_"
+        }
     }
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force

@@ -1,105 +1,36 @@
-# Document maintenance roadmap
+# Document maintenance
 
-**Status** — [D-018](decisions.md#d-018-on-demand-indexing-and-embedding-reuse)
-records the 0.3.0 indexing decision.
-[D-019](decisions.md#d-019-single-pass-refresh-and-deferred-document-reads)
-covers incremental reads in 0.3.1. See the [agent guide](../AGENTS.md)
-for the CLI. On-demand search is implemented. The [search skill](../skills/den/SKILL.md)
-has an [optional Codex installer](SKILL_PLAN.md#sp3--codex-installation).
-Feedback and usage reporting remain deferred.
-
-| Priority | When | What den supplies | What the user or agent decides |
-| --- | --- | --- | --- |
-| P0.1 · On demand | Starting a search | A fresh view of eligible documents, including new drafts | Which paths to select with `den-knowledge` |
-| P0.2 · Search skill | Asking about a project's decisions or conventions | A short route from a question to the source passage | Which evidence supports the answer |
-| P1 · Feedback | Using search results | Better ranking for similar questions | Whether a result helped with this task |
-| P2 · Frequency | Reviewing documents deliberately | How often and how recently files appeared in results | Which files deserve a closer look |
-
-## Boundaries
-
-- Source files remain authoritative. Keep the existing `den-knowledge`
-  attribute. Require no frontmatter, document IDs or review dates.
-- Follow [D-005 and D-007](decisions.md). Den returns evidence. A user or
-  agent reads the surrounding material, resolves conflicting claims and
-  decides whether to edit, archive or delete anything. Review the smallest
-  relevant passage and preserve historical context.
-- Keep inference and storage local. The optional agent skill works with the
-  user's existing agent and editing tools. Den needs no hosted service,
-  generative model or API key.
-- Review never blocks a commit. This roadmap adds neither a general fact
-  checker nor recurring whole-repository audits.
+Search refreshes saved documents on demand. A user or agent reviews the
+source and decides which claims are outdated. Feedback and usage reports
+are proposals only.
 
 ## On-demand indexing
 
-The target workflow has two steps. Select knowledge paths in
-`.gitattributes`, then search. For example, with `docs/*.md den-knowledge`,
-save a new `docs/auth.md` and run `den search "how do I log in?"`. The first
-query can find the draft immediately. No `git add`, `den index` or hook
-installation is required. Editing the draft changes what the next query
-can find. Deleting it removes it from the next result set.
+Save a Markdown file directly under `docs/` and run `den search "your question"`.
+The [repository rules](../.gitattributes) also select the root README,
+agent guide and search skill. An eligible draft is searchable before
+`git add`. No frontmatter or background watcher is required. If a file
+contains 10 in HEAD, 20 in the Git staging area and 30 on disk, search
+sees 30 and leaves 20 staged.
 
-**Search triggers automatic refresh.** The daemon can keep the model warm
-between requests. Starting the daemon, checking status and saving files leave the index
-untouched. There is no file watcher, debounce queue, timer or background
-refresh. The first request after a change pays the cost of preparing the
-current snapshot.
+See the [quick start](../README.md#quick-start) for selection, ignore rules
+and symlinks, [D-018 and D-019](decisions.md#d-018-on-demand-indexing-and-embedding-reuse)
+for design rationale and [incremental reads](DAEMON.md#incremental-reads)
+for cache invalidation. Run the [document checks](../AGENTS.md#document-verification)
+when changing indexing or search.
 
-### P0.1 · Prepare the current worktree
+Version 0.3.0 removed manual indexing and Git hook installation. Den leaves
+existing hooks untouched. Remove calls to `den index` from old pre-commit
+hooks while preserving any unrelated checks.
 
-Each worktree has an independent daemon and active index. Search reads
-saved files and applies that worktree's attributes.
+## Reviewing a document
 
-For a working-tree request, enumerate tracked paths plus untracked paths
-that survive Git's standard ignore rules. Apply Git's `den-knowledge`
-attribute resolution to both sets. A matching untracked file participates
-by default. Ignore rules do not exclude already tracked files. Exclude
-`.git/`, `.den/` and paths escaping the repository. For a selected file
-symlink, follow the target within the worktree and retain the link path
-in results. This includes Git link placeholders on systems without native
-symlinks. Skip broken links, cycles and ignored untracked targets. Keep the
-existing regular-file and text validation. Never stage a file on the user's
-behalf. Local drafts remain local and disappear from the view when removed
-or excluded. If Git cannot enumerate the files or read the rules reliably,
-abort the refresh and report the problem.
-
-Each request keeps the text, hash, line numbers and byte offsets of
-each returned document consistent. Files may be read at different times.
-
-1. Compare the current Git selection to the active index on every request.
-   A branch switch can leave a clean Git diff. Read newly selected paths
-   even if their timestamps are old.
-2. Check [file identity and timestamps](DAEMON.md#incremental-reads)
-   to skip unchanged files. Recheck replaced directories, former Git
-   link placeholders and same-size edits with a restored modification
-   time and a newer change time.
-3. Split changed files, reuse compatible vectors and encode the remaining
-   inputs. Publish atomically. Keep worktree scans and encoding outside
-   the SQLite write transaction. A save during encoding can be picked up
-   by the next search. A failed refresh preserves the previous index.
-4. Load result text on demand, reusing captured or cached bodies by hash.
-   Skip stale candidates and disclose incomplete coverage in text and JSON.
-   Preserve the priority of concurrent throughput, then single-file
-   latency, then freshness.
-
-For a partially staged file with a timeout of 10 in HEAD, 20 staged and 30
-on disk, search sees 30. The staged copy remains unchanged.
-
-### Storage and upgrades
-
-Keep one active index under `.den/` per worktree. A branch switch reconciles
-the differences on the next search. Accept re-encoding content that left the
-active index. Defer an independent historical embedding cache until evidence
-shows that repeated encoding warrants it.
-
-Version 0.3.0 removes manual indexing and Git hook installation. For existing
-installations, follow the [upgrade instructions](../README.md#upgrading-to-030)
-before replacing the executable. Den leaves existing hooks untouched.
-
-## P0.2 · Help agents search project documents
-
-Follow the [skill design and release plan](SKILL_PLAN.md). The first
-skill retrieves evidence with the existing search CLI and points back to
-the saved source. It makes no automatic judgments about document freshness.
+Use the [search skill](../skills/den/SKILL.md) to find evidence and read
+its surrounding section. Check the version and later decisions before
+changing a claim. Keep useful measurements tied to the build that produced
+them. Users and agents decide whether to edit, archive or delete a document
+([D-005](decisions.md#d-005-human-judgment-controls-document-lifecycle)).
+Den never blocks commits for document review.
 
 The change-review prototype was retired before release. Across four
 projects, 17 of 23 withheld edits appeared in the first five results.
@@ -109,9 +40,15 @@ the actual patch to exclude those passages recovered only one extra
 target. These historical cases do not establish general performance.
 Do not recreate automatic change review in the skill.
 
-## P1 · Improve search ranking with binary feedback
+## Deferred proposals
 
-### One question per result
+Feedback, reranking and usage counters below are design notes. The CLI
+does not collect votes or usage statistics. Neither proposal authorizes
+automatic deletion or a recurring repository audit.
+
+### P1 · Proposed binary feedback
+
+#### One question per result
 
 **Did this passage help with this query?** Use `good` when it did and `bad`
 when it was irrelevant, misleading or unusable for the task. Skip anything
@@ -120,13 +57,7 @@ per-search confirmation is required.
 
 A future feedback workflow could reuse judgments an agent made while working.
 Batch them at a natural stopping point. A human can use the same interface.
-The following IDs are illustrative.
-
-```sh
-den feedback a12 good
-den feedback b34 bad
-den feedback --good a12 c56 --bad b34
-```
+The proposed interface would accept one or more ID and vote pairs.
 
 Give each eligible search result a short, repository-local feedback ID in
 JSON and make it available in text output for manual feedback. Resolve the
@@ -140,7 +71,7 @@ queries and the specific content version. A `good` vote cannot certify a
 claim. A `bad` vote cannot distinguish a poor match from a factual error.
 Neither vote authorizes a lifecycle decision.
 
-### Where feedback enters search
+#### Where feedback enters search
 
 In [the current search pipeline](../src/search.rs), vector retrieval starts
 with up to eight times the file limit in candidate chunks, capped at 4,096.
@@ -166,7 +97,7 @@ chunk range and chunk hash. Invalidate incompatible entries on content or
 pipeline changes. This conservative choice loses some useful feedback when
 unrelated parts of a file change. It prevents old votes following new text.
 
-### First ranking experiment
+#### First ranking experiment
 
 For query `q` and candidate chunk `c`, consider compatible votes for that
 chunk. Let `y_i` be +1 for good and −1 for bad. Use a nonnegative weight
@@ -184,7 +115,7 @@ applicable votes, preserve the original order, including ties. Calibrate
 the similarity cutoff, smoothing and maximum adjustment on replay data
 before enabling reranking by default. Keep a semantic-only comparison path.
 
-## P2 · Show retrieval frequency during maintenance
+### P2 · Proposed retrieval frequency report
 
 Count a file once per ordinary search that actually returns it, regardless
 of how many passages it contributes. Exclude internal candidates, retries of
@@ -214,7 +145,7 @@ Show the observation window and resets. A quiet repository, a new clone
 and a rarely needed recovery guide all call for caution. Frequency alone
 never changes ranking, hides a result or triggers deletion.
 
-## Local state and failure handling
+### Proposed local state and failure handling
 
 Keep optional feedback and counters in ignored, repository-local storage
 under `.den/`, separate from the rebuildable index. Git cannot reconstruct
@@ -231,17 +162,12 @@ concurrent clients. If history is unavailable, search should fall back to
 semantic ranking and explicit feedback submissions should report failure.
 No history failure should prevent indexing or committing.
 
-## Delivery and verification
+## Verification for future work
 
-| Stage | First deliverable | What to verify before expanding |
-| --- | --- | --- |
-| P0.1 | On-demand refresh | Search a new untracked draft before staging. Test ignored files, attribute changes, same-size edits, deletions, clean branch switches and partial staging. Verify that Git staging and existing hooks are untouched. |
-| P0.2 | Search skill | Test discovery, source verification, fallback, installation and upgrade on clean projects. Compare answers with and without the skill. |
-| P1 | Binary feedback capture, then offline reranking experiments | Verify retry and correction behavior, version isolation, unchanged rankings without votes, and promotion across the display cutoff. Measure held-out ranking and latency. |
-| P2 | Local counters, then an on-demand usage view | Verify one count per returned file, maintenance exclusions, new files, history resets and idle repositories. Check that counts never change search or source files. |
-
-For P0.1, run the [worker verification tests](DAEMON.md#verification).
-For P0.2, run the [skill evaluation](SKILL_PLAN.md#sp2--evaluate-real-tasks).
+Test feedback retry, correction, version isolation and promotion across
+the display cutoff. With no votes, rankings must stay identical.
+For counters, test exclusions, resets and idle repositories. Verify
+that usage never changes ranking or source files.
 
 For feedback, compare semantic and adjusted rankings on the same candidate
 pool using the [retrieval benchmark](decision-retrieval-benchmark.md).
@@ -249,9 +175,3 @@ Keep evaluation votes out of ranking inputs. Separate repeated intents from
 new ones, report Hit@5, MRR@10 and warm latency, and inspect regressions.
 The benchmark's graded judgments stay separate from the two user-facing
 feedback choices.
-
-For any indexing or search implementation, repeat the
-[repository verification](../AGENTS.md#document-verification). Check
-`den-knowledge` selection for `docs/decisions.md`, index it without metadata,
-retrieve a decision with its path and lines, and prove that search sees
-saved worktree edits while leaving a different staged blob untouched.
