@@ -117,46 +117,6 @@ impl Drop for Worker<'_> {
 }
 
 #[test]
-fn missing_project_pin_does_not_bootstrap_a_store_or_change_the_pin() {
-    use den::models::{ModelRef, BEKKO};
-
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    run(root, "git", &["init", "-q"]);
-    let pin = ModelRef::new(BEKKO.into(), "a".repeat(40)).unwrap();
-    pin.write(root).unwrap();
-    for args in [
-        ["search", "query", "--data-dir", "empty"].as_slice(),
-        &["daemon", "start", "--data-dir", "empty"],
-    ] {
-        let out = command(root, DEN, args).output().unwrap();
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success());
-        assert!(
-            error.contains(&format!("den model fetch --revision {}", pin.revision)),
-            "{error}"
-        );
-        assert!(!root.join("empty").exists());
-        assert_eq!(ModelRef::read(root).unwrap().as_ref(), Some(&pin));
-        assert_stopped(root);
-    }
-}
-
-#[test]
-fn invalid_project_reference_reports_the_child_error() {
-    let repo = tempfile::tempdir().unwrap();
-    let root = repo.path();
-    run(root, "git", &["init", "-q"]);
-    fs::create_dir(root.join(".den")).unwrap();
-    fs::write(root.join(".den/model.json"), "invalid").unwrap();
-    let out = command(root, DEN, &["search", "test"]).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success());
-    assert!(stderr.contains("model"), "{stderr}");
-    assert_stopped(root);
-}
-
-#[test]
 fn removed_commands_cannot_change_git_hooks_or_initialize_a_worker() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -166,6 +126,8 @@ fn removed_commands_cannot_change_git_hooks_or_initialize_a_worker() {
     fs::write(&hook, "custom hook").unwrap();
     for args in [
         &["index"][..],
+        &["model", "fetch"],
+        &["model", "list"],
         &["index", "--staged"],
         &["install-hook", "--force"],
     ] {
@@ -178,7 +140,7 @@ fn removed_commands_cannot_change_git_hooks_or_initialize_a_worker() {
 }
 
 #[test]
-#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+#[ignore = "uses the embedded Bekko model"]
 fn search_follows_working_files_without_changing_staged_blobs() {
     let dir = tempfile::Builder::new()
         .prefix("den's 验收 ")
@@ -410,13 +372,7 @@ fn parallel_refresh_preserves_results_and_reuses_the_active_index() {
 #[test]
 #[ignore = "runs concurrent inference on the pinned CPU model"]
 fn shared_session_matches_serial_inference() -> anyhow::Result<()> {
-    use den::models::{select_reference, ModelStore};
-
-    let store = ModelStore::new(None)?;
-    let files = store.ensure(&select_reference(&store, None, None)?)?;
-    let runtime = store.ensure_runtime()?.canonicalize()?;
-    ort::init_from(runtime.to_str().unwrap()).commit()?;
-    let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 128, 384)?;
+    let model = den::embedding::Bekko::load(128)?;
     let texts = [
         "BTC_ENABLED".to_owned(),
         "Basin 能连上但读文件超时怎么排查？".to_owned(),
@@ -473,7 +429,7 @@ fn commit_fixture(root: &Path) {
 }
 
 #[test]
-#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+#[ignore = "uses the embedded Bekko model"]
 fn warm_worker_detects_replaced_ancestor_with_old_documents() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -509,7 +465,7 @@ fn warm_worker_detects_replaced_ancestor_with_old_documents() {
 }
 
 #[test]
-#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+#[ignore = "uses the embedded Bekko model"]
 fn running_worker_reconciles_clean_branch_switches() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -567,7 +523,7 @@ fn running_worker_reconciles_clean_branch_switches() {
 }
 
 #[test]
-#[ignore = "uses the pinned Bekko model and ONNX Runtime"]
+#[ignore = "uses the embedded Bekko model"]
 fn linked_worktrees_keep_separate_workers_and_knowledge() {
     let dir = tempfile::tempdir().unwrap();
     let main = dir.path().join("main");
@@ -597,7 +553,7 @@ fn linked_worktrees_keep_separate_workers_and_knowledge() {
 }
 
 #[test]
-#[ignore = "requires the pinned Bekko model and ONNX Runtime"]
+#[ignore = "requires the embedded Bekko model"]
 fn search_formats_use_the_same_worktree_content() {
     let dir = tempfile::Builder::new()
         .prefix("den 验收 ")
@@ -624,7 +580,12 @@ fn search_formats_use_the_same_worktree_content() {
     fs::write(root.join(path), &staged).unwrap();
     run(root, "git", &["add", ".gitattributes", path]);
     fs::write(root.join(path), &source).unwrap();
+    // The old project pin has no authority over the embedded encoder.
+    fs::create_dir_all(root.join(".den")).unwrap();
+    let pin = root.join(".den/model.json");
+    fs::write(&pin, "old project reference").unwrap();
     let text = run(root, DEN, &["search", query]);
+    assert_eq!(fs::read_to_string(pin).unwrap(), "old project reference");
     assert_eq!(
         run(&root.join("docs"), DEN, &["daemon", "status"]).trim(),
         "ready"

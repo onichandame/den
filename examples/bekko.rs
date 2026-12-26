@@ -1,4 +1,4 @@
-//! Evaluate local or on-demand Bekko assets against den's own documents.
+//! Evaluate local Bekko assets against den's own documents.
 
 use std::{
     fs,
@@ -9,35 +9,24 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use clap::Parser;
-use den::embedding::Bekko;
-use den::models::{select_reference, ModelStore};
+#[path = "bekko/onnx.rs"]
+mod onnx;
+use onnx::Bekko;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
-#[command(
-    about = "Evaluate local Bekko ONNX embeddings against repository documents",
-    long_about = "A prototype, not the den search backend. Missing model assets download on demand.\nModel versions are pinned in project .den/model.json; weights stay in user data storage."
-)]
+#[command(about = "Evaluate local Bekko ONNX embeddings against repository documents")]
 struct Args {
     /// Path to the ONNX Runtime shared library, not a directory.
     #[arg(long)]
     runtime: PathBuf,
     /// Path to Bekko a8m onnx/model.onnx (author-recommended artifact).
-    #[arg(long, requires = "tokenizer")]
-    model: Option<PathBuf>,
-    /// Path to the tokenizer.json from the same model revision.
-    #[arg(long, requires = "model")]
-    tokenizer: Option<PathBuf>,
-    /// Persistent den data root; defaults to the platform user data directory.
-    #[arg(long, conflicts_with = "model")]
-    data_dir: Option<PathBuf>,
-    /// Project holding the portable model reference.
-    #[arg(long, default_value = ".")]
-    project_dir: PathBuf,
-    /// Exact HF commit development override; otherwise use project pin or the built-in pin.
-    #[arg(long, conflicts_with = "model")]
-    revision: Option<String>,
+    #[arg(long)]
+    model: PathBuf,
+    /// Tokenizer from the same revision.
+    #[arg(long)]
+    tokenizer: PathBuf,
     /// Markdown document to split at level-two headings; repeat for multiple files.
     #[arg(long, required = true)]
     document: Vec<PathBuf>,
@@ -165,17 +154,7 @@ fn run(args: Args) -> Result<()> {
             case.expected_heading
         );
     }
-    let (model, tokenizer) = match (&args.model, &args.tokenizer) {
-        (Some(model), Some(tokenizer)) => (model.clone(), tokenizer.clone()),
-        _ => {
-            let store = ModelStore::new(args.data_dir.as_deref())?;
-            let reference =
-                select_reference(&store, Some(&args.project_dir), args.revision.as_deref())?;
-            let files = store.ensure(&reference)?;
-            files.reference.write(&args.project_dir)?;
-            (files.model, files.tokenizer)
-        }
-    };
+    let (model, tokenizer) = (args.model, args.tokenizer);
     let dimensions = args.dimensions.parse::<usize>()?;
     let asset_bytes = fs::metadata(&model)?.len() + fs::metadata(&tokenizer)?.len();
     let runtime_bytes = fs::metadata(&args.runtime)?.len();

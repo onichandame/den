@@ -5,11 +5,25 @@ edition = "2021"
 description = "Local-first semantic search for Git worktrees"
 license = "MIT"
 
+# On AArch64 gemm 0.19 needs inlining to keep its FP16 assembly inside
+# target-feature kernels even when den itself is compiled for debugging.
+[profile.dev.package.gemm-f16]
+opt-level = 3
+
+[profile.release]
+strip = "symbols"
+
+[build-dependencies]
+sha2 = "0.10"
+prost = "0.14"
+zstd = { version = "0.13", default-features = false }
+
 [dependencies]
+candle-core = { version = "=0.11.1", optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
 dirs = "6"
-hf-hub = { version = "=0.4.3", default-features = false, features = ["ureq"] }
 hashlink = "0.10"
 sha2 = "0.10"
 tempfile = "3"
@@ -38,20 +52,17 @@ aho-corasick = "1.1"
 url = "2.5"
 textwrap = { version = "0.16", default-features = false, features = ["unicode-width", "std", "unicode-linebreak"] }
 unicode-segmentation = "1.13"
-ureq = { version = "2.12", features = ["tls"] }
-flate2 = "1"
-tar = "0.4"
-zip = "6"
 
 [features]
 default = ["bekko", "codex"]
 codex = []
-bekko = ["dep:ort"]
+bekko = ["dep:candle-core", "dep:zstd"]
+ort-probe = ["bekko","dep:ort"]
 
 
 [[example]]
 name = "bekko"
-required-features = ["bekko"]
+required-features = ["ort-probe"]
 
 [[example]]
 name = "index_probe"

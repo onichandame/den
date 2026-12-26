@@ -14,23 +14,20 @@ Search refreshes the local index on demand, including selected drafts before
 `git add`. See [Codex integration](#optional-codex-integration) for the optional
 search skill and startup hint.
 
-## Upgrading to 0.3.4
+## Upgrading to the single-file build
 
-Stop the worker in each active worktree with `den daemon stop` before
-installing the new release. The first search rebuilds the index once
-using the new weights and keeps your project pin and chunk settings.
-Older asset directories can coexist with the new bundle for rollback.
+The executable includes the encoder and tokenizer. Copy just `den` or
+`den.exe` to a machine with Git. Search works offline on first use.
 
-## Upgrading to 0.3.2
+The first search replaces an incompatible running worker and rebuilds an
+incompatible index once. Chunk settings are preserved. On Windows stop
+active workers before replacing the executable. Workers too old to reply to
+a status probe also need a manual `den daemon stop`.
 
-Stop the worker in each active worktree with `den daemon stop`, then
-rerun the installer or extract the entire release archive. Keep the
-`den-assets-*` directory beside the executable. The default model now
-works offline on first search. Existing project pins still apply.
-
-For source builds or a project pinned to a different revision, see
-[storage and releases](#storage-and-releases) before going offline.
-If upgrading from 0.3.0 or earlier, also follow the notes below.
+This build retires `den model fetch`, `den model list`, `--data-dir` and
+`--runtime`. All worktrees use the embedded model, including those with an
+older project pin. Old asset directories, user caches and `.den/model.json`
+are left untouched for rollback. Keep the old version if you need its pin.
 
 ## Upgrading to 0.3.1
 
@@ -63,12 +60,9 @@ Den never edits hooks on upgrade.
 
 ## Install
 
-The complete release archive includes the executable, the Bekko model,
-its tokenizer and the native ONNX Runtime. With Git installed, you can
-unpack the archive on an offline machine and search immediately. Keep
-the `den-assets-*` directory beside the executable when moving it.
-Older archives through 0.3.1 contain only the executable and can
-download assets on first use.
+Each new release archive contains one native executable. Git and the
+normal system libraries are required. No Python, ONNX Runtime, extra
+model files or network access are needed to search.
 
 ### Linux and macOS
 
@@ -76,7 +70,7 @@ download assets on first use.
 curl -fsSL https://raw.githubusercontent.com/onichandame/den/main/install.sh | sh
 ```
 
-The installer puts the executable and its assets in `$HOME/.local/bin`.
+The installer puts the executable in `$HOME/.local/bin`.
 Add that directory to `PATH` when the installer reports it is missing.
 Run the install command again to upgrade den.
 
@@ -184,7 +178,7 @@ semantic search and omit all Codex commands and embedded skill text, run
 
 Each worktree gets a separate background worker and `.den/index.sqlite`.
 The first search starts the worker and builds the index. Starting the worker
-loads the pinned model and ONNX Runtime from local files. Neither command downloads assets.
+loads the embedded Bekko model and tokenizer into memory for Candle CPU inference.
 Use `den daemon start` to warm it up without indexing any documents.
 The worker exits after 30 minutes of inactivity.
 
@@ -289,24 +283,17 @@ syntax and no terminal escapes. Use `--json` for complete source excerpts.
 
 ## Storage and releases
 
-The bundled Bekko revision is `c721113d59a1d91b447450324f51c4b3332c924a`.
-The bundle uses a 4-bit token embedding table with 32 weights per scale.
-The transformer, tokenizer and 384-dimensional output stay unchanged.
-Quantization runs during packaging. Search works offline without Python.
-If your project pins a different revision, run `den model fetch --project-dir .`
-while online to prepare it. Additional models live in the platform user
-data directory (`$XDG_DATA_HOME/den` or `~/.local/share/den` on Linux).
-`--data-dir` overrides this store. It leaves bundled assets in place.
-See [model storage](docs/MODEL_STORAGE.md) for packaging and recovery.
+The default build uses Bekko A8M with a signed INT4 token table in groups
+of 32 and a 384-dimensional output. The worker decompresses its weights
+and tokenizer in memory. The only persistent search state is local to
+the worktree. See [model packaging](docs/MODEL_STORAGE.md) for digests,
+offline builds and index compatibility.
 
-The [release workflow](.github/workflows/release.yml) builds x86_64 and ARM64
-packages for Linux, macOS and Windows when a `vX.Y.Z` tag matches the version
-in `Cargo.toml`. Linux binaries require glibc. Build from source with
-`cargo build --release --locked`. For a standalone source build, run
-`cargo run --release --locked -- model fetch` once to prepare the model
-and runtime before searching. This uses the original upstream model.
-To test the same INT4 weights as a release, follow the
-[offline packaging steps](docs/MODEL_STORAGE.md#offline-releases).
+The [release workflow](.github/workflows/release.yml) builds x86_64 and
+ARM64 packages for Linux, macOS and Windows on a matching `vX.Y.Z` tag.
+Linux binaries require glibc. To build from source, run
+`cargo build --release --locked`. The first build uses curl to fetch
+about 164 MB of pinned source assets unless prepared locally.
 
 ### Windows Git integration
 

@@ -9,7 +9,7 @@ of labeled evidence. They do not measure generated answer accuracy.
 
 Use Python 3.11+, Git and a complete native release directory. The
 [runner](../tests/retrieval_quality.py) creates disposable Git repositories
-and calls the unpacked executable with an empty data directory. It never
+and calls the unpacked executable with a fresh worktree and, for legacy builds, an empty data directory. It never
 adds a query or answer key to those repositories. The project track reads
 the pinned Git objects and needs the v0.3.2 commit in local history.
 

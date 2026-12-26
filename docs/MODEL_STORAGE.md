@@ -1,132 +1,61 @@
-# Persistent Model Storage
+# Single-file encoder
 
-Model version means a full 40-character Hugging Face model repository commit
-SHA, not the version of the Rust download library. The initial supported model
-is `hotchpotch/bekko-embedding-v1-a8m`. Additional models require an explicit
-artifact and encoding contract before use.
+The default Rust build embeds [Bekko A8M](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m)
+at revision `c721113d59a1d91b447450324f51c4b3332c924a`. Each release
+archive contains only `den` or `den.exe`. Run `den --help` for the
+[Bekko license](Bekko-LICENSE.txt). Git and normal OS libraries remain
+required. There is no model download or file extraction at first search.
 
-## Offline releases
+## Preparing a build
 
-Every native package includes a `den-assets-*` directory beside the
-executable. Its name includes the source revision prefix, quantization,
-weight digest prefix and native runtime package. Keep both together when
-copying or extracting den.
-Reinstalling the same model and runtime reuses the directory. Updates
-download the complete archive, even when only the CLI changed.
+Run `cargo build --release --locked`. The [build script](../build.rs)
+uses curl over HTTPS for missing inputs, stores them under Cargo's build
+output and verifies SHA-256 before parsing. Separate Cargo targets or
+profiles can have separate build directories. To share verified inputs
+or build offline, place these files in the ignored `target/den-model/`
+directory at the repository root first.
 
-On startup den resolves this directory from the executable path and
-checks the model, tokenizer and runtime against SHA-256 digests embedded
-in the binary. The default model loads directly from there, with no
-copy into user data. `--runtime` overrides the library. Missing or damaged
-bundled files require reinstalling the complete archive.
-`den model list` includes the bundled revision once.
+| Local file | Pinned upstream file | SHA-256 |
+| --- | --- | --- |
+| `model.onnx` | [onnx/model.onnx](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/c721113d59a1d91b447450324f51c4b3332c924a/onnx/model.onnx) | `96d8cc6199e96357b21b2fb12f6d7ffd2d4abc7b182fe94b5468fbd6dc819af7` |
+| `tokenizer.json` | [tokenizer.json](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/c721113d59a1d91b447450324f51c4b3332c924a/tokenizer.json) | `8bd47075711f75a143d1b78e01a41cc65c1c591b00d3cfeffc23db07adce1392` |
 
-Search and daemon startup never fetch missing assets. A project pin
-takes precedence over the default. For another revision, prepare the
-user store with `den model fetch --project-dir .` while online. For a
-source build without a bundle, `den model fetch` prepares both the default
-model and ONNX Runtime. A release with a matching pin verifies its
-bundle instead.
+With those inputs and Cargo dependencies available, build using
+`cargo build --offline --release --locked`. Cargo's offline switch
+alone does not constrain external programs run by build scripts.
+A clean removes the target directory, including manually prepared inputs.
+To recover from a digest mismatch, replace the affected source with the
+verified file. Avoid committing downloaded or generated assets.
 
-The release uses a derived Bekko ONNX model. The
-[converter](../scripts/bekko_quantize.py) verifies the upstream bytes,
-packs the token table as signed INT4 with a scale per 32 weights, and
-replaces its lookup with `GatherBlockQuantized`. The tokenizer and
-transformer layers are unchanged. The release tool verifies the resulting
-92,210,514-byte model against the SHA-256 in [bundle.rs](../src/models/bundle.rs).
-The original HF snapshot stays intact. Standalone source builds and
-other project revisions use the original files in the persistent store.
+The build host reads the exact ONNX export, quantizes the token table in
+groups of 32, and packs the scales, rotary frequencies, normalization
+vectors and linear projections into a fixed layout. The 92,124,800 bytes
+must match the [manifest](../src/models/manifest.rs) before Zstandard
+compression. The tokenizer is embedded without changes. A debug build
+uses faster compression. Both produce the same decoded assets. The
+worker verifies their lengths and digests in memory before inference.
 
-The project pin identifies the upstream commit. The index fingerprint
-also includes the SHA-256 of the actual ONNX weights. After stopping the old
-worker, the next search re-embeds the worktree if the digest changed or is
-absent in the old index. Switching between the source build and a packaged
-build can therefore trigger another rebuild. The installer leaves older
-asset directories in place so the older binary can still use them.
+## Upgrades
 
-To stage a native build for an offline machine, use a new output directory
-and Python 3.12 on the build host. Install the packaging dependencies first.
-The staging step can run offline with a prepared user store. Python and
-the source weights are excluded from the release.
+The CLI has no model management commands or runtime path flags. The
+worker ignores `.den/model.json`, adjacent `den-assets-*` and old user
+stores. They remain available for rollback. A worktree that relied on
+another pin now uses the embedded model. Stop active workers before
+replacing the executable on Windows.
 
-```sh
-python -m pip install --only-binary=:all: -r scripts/quantization-requirements.txt
-cargo build --locked --release --bin den
-cargo run --locked --release --example release_bundle -- target/release/den target/package
-```
+Search and daemon start negotiate compatibility with any existing worker.
+The [daemon](DAEMON.md) gracefully retires a responsive incompatible
+worker. An old worker without a working status probe needs an explicit
+`den daemon stop`. Rebuilding the index preserves the chunk settings.
+Encoder, tokenizer, dimensions, pooling and chunking changes invalidate
+old vectors. Changes in compression or CLI version alone do not.
 
-On Windows use `target/release/den.exe`. Copy the entire output directory.
-The staging tool includes the [Bekko](https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m)
-and [ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.22.0)
-licenses and the runtime's third-party notices. When updating pins, verify
-the upstream files and update the digests in [bundle.rs](../src/models/bundle.rs).
-Keep generated packages and weights outside Git.
-See the [model comparison](EMBEDDING_CANDIDATES.md) for retrieval and size tradeoffs.
-Use the [release size benchmark](RELEASE_SIZE.md) to compare a new archive
-with the published v0.3.2 package for the same platform.
+## Changing the encoder
 
-## Use
-
-```sh
-cargo run -- model fetch --project-dir . --json
-cargo run -- model list --json
-```
-
-With no project pin or explicit revision, fetch uses the built-in pinned commit.
-After all files are verified, it writes `.den/model.json`:
-
-```json
-{
-  "model": "hotchpotch/bekko-embedding-v1-a8m",
-  "revision": "c721113d59a1d91b447450324f51c4b3332c924a"
-}
-```
-
-Subsequent fetches reuse this commit. To deliberately change it for development,
-pass `--revision <full-commit-sha>`. Omitting `--project-dir` prepares assets
-without writing a project reference. The Bekko example defaults its project
-directory to `.`.
-
-## User store locations and integrity
-
-On Linux the default root is `$XDG_DATA_HOME/den`, falling back to
-`~/.local/share/den`. `--data-dir <path>` overrides this store. Other
-platforms use their standard application data directory through `dirs`.
-
-Model assets, manifests and locks live below this root's `models/` directory.
-The HF client's blob/snapshot layout deduplicates identical blobs across
-revisions. Although the library calls its storage API `Cache`, den treats it as
-persistent application data: no automatic expiration or cleanup is scheduled.
-The project stores logical model references and rebuildable index state only;
-it stores no absolute model paths. ONNX Runtime is retained under the same
-data root's `runtime/` directory when installed by den. Without a bundle, the worker
-uses the unique runtime found there; `--runtime` remains an explicit override
-when several runtimes are installed or when using a development build.
-
-Each model revision has a filesystem lock. Downloads use temporary partial
-files and must pass expected length and HF LFS SHA-256 checks before den
-publishes the complete manifest and project reference. Existing files are
-checked again before use; corruption fails explicitly. Incomplete fetches do
-not replace the project pin. A process crash may leave resumable partial files.
-
-## HF Client Validation
-
-The implementation uses the published synchronous `hf-hub` 0.4.3 client.
-Dependency pinning is separate from the model commit pin above. Its HTTP
-download path supports range resume, blob locking and local snapshot lookup.
-Den adds complete-file verification, a revision-level lock and project pins.
-The API endpoint is explicit and public downloads use no HF token or HF
-environment configuration. Standard transport proxy behavior is retained.
-
-Executable tests cover exact-SHA request paths, resuming a partial download,
-concurrent preparation, portable references and same-length file corruption.
-The ignored live test resolves the actual HF commit and downloads the small
-pooling configuration file. A full model fetch passed remote SHA-256
-verification for 164,462,521 bytes of weights and tokenizer data. ONNX
-inference then passed against this project's documents using the recorded
-commit. These checks establish the download and retention path.
-
-```sh
-cargo test --all-targets --features bekko
-cargo test --test hf_hub_capabilities -- --ignored --nocapture
-```
+Update the source revision and digests, converter, and Candle implementation
+together. Confirm the sequence length, prefixes, tokenizer, pooling and output
+size. Changing the 384-dimensional output also requires a SQLite migration.
+Update the encoding contract and license when needed. Compare full archives
+using the [size benchmark](RELEASE_SIZE.md) and run both [retrieval
+tracks](RETRIEVAL_QUALITY.md). The [ONNX example](BEKKO_EXPERIMENT.md)
+remains available for developer comparisons only.

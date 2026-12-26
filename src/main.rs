@@ -6,11 +6,7 @@ mod worker;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use den::{
-    models::{select_reference, Bundle, ModelStore, DEFAULT_REVISION},
-    search::Response as SearchResponse,
-    source::repository,
-};
+use den::{search::Response as SearchResponse, source::repository};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -28,6 +24,10 @@ use std::{
     arg_required_else_help = true,
     disable_help_subcommand = false
 )]
+#[cfg_attr(
+    feature = "bekko",
+    command(after_long_help = concat!("Embedded encoder\n\n", include_str!("../docs/Bekko-LICENSE.txt")))
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -39,11 +39,6 @@ enum Command {
     #[cfg(feature = "codex")]
     Codex(codex::Args),
 
-    /// Download or list persistent, commit-pinned local models.
-    Model {
-        #[command(subcommand)]
-        command: ModelCommand,
-    },
     /// Refresh the worktree index and print ranked document excerpts.
     Search(SearchArgs),
 
@@ -63,10 +58,6 @@ enum DaemonCommand {
     Start {
         #[arg(long)]
         repo: Option<PathBuf>,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        runtime: Option<PathBuf>,
         /// Run in the foreground for diagnostics or process supervision.
         #[arg(long)]
         foreground: bool,
@@ -80,33 +71,6 @@ enum DaemonCommand {
     Status {
         #[arg(long)]
         repo: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum ModelCommand {
-    /// Verify bundled assets or download the pinned model and runtime for local use.
-    Fetch {
-        /// Exact HF commit hash for development overrides; defaults to the built-in pin.
-        #[arg(long)]
-        revision: Option<String>,
-        /// Store model reference in this project's .den/model.json after success.
-        #[arg(long)]
-        project_dir: Option<PathBuf>,
-        /// Persistent den data root; defaults to $XDG_DATA_HOME/den on Linux.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Emit the portable model reference as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// List locally prepared model versions; no network or automatic deletion.
-    List {
-        /// Persistent den data root; defaults to the platform user data directory.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -152,14 +116,6 @@ struct SearchArgs {
     #[arg(long, value_name = "PATH")]
     repo: Option<PathBuf>,
 
-    /// Persistent model data root; defaults to the standard user data directory.
-    #[arg(long)]
-    data_dir: Option<PathBuf>,
-
-    /// ONNX Runtime shared library override. Defaults to the bundled library.
-    #[arg(long)]
-    runtime: Option<PathBuf>,
-
     /// Maximum indexing threads (1..8). Defaults to available CPUs, up to 8.
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=den::index::MAX_THREADS as i64))]
     threads: Option<u8>,
@@ -196,60 +152,6 @@ async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         #[cfg(feature = "codex")]
         Command::Codex(args) => codex::run(args)?,
-        Command::Model { command } => match command {
-            ModelCommand::Fetch {
-                revision,
-                project_dir,
-                data_dir,
-                json,
-            } => {
-                let store = ModelStore::new(data_dir.as_deref())?;
-                let reference =
-                    select_reference(&store, project_dir.as_deref(), revision.as_deref())?;
-                let bundle = Bundle::discover()?;
-                let (files, location) = match &bundle {
-                    Some(bundle) if reference.revision == DEFAULT_REVISION => {
-                        (bundle.model()?, bundle.directory.as_path())
-                    }
-                    _ => (store.ensure(&reference)?, store.root()),
-                };
-                match bundle.as_ref() {
-                    Some(bundle) => bundle.runtime()?,
-                    None => store.ensure_runtime()?,
-                };
-                if let Some(project) = project_dir {
-                    files.reference.write(&project)?;
-                }
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&files.reference)?);
-                } else {
-                    println!(
-                        "Ready: {}@{}\nPersistent data: {}",
-                        reference.model,
-                        reference.revision,
-                        location.display()
-                    );
-                }
-            }
-            ModelCommand::List { data_dir, json } => {
-                let mut installed = ModelStore::new(data_dir.as_deref())?.installed()?;
-                if let Some(bundle) = Bundle::discover()? {
-                    let reference = bundle.model()?.reference;
-                    bundle.runtime()?;
-                    if !installed.contains(&reference) {
-                        installed.push(reference);
-                        installed.sort_by(|a, b| a.revision.cmp(&b.revision));
-                    }
-                }
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&installed)?);
-                } else {
-                    for reference in installed {
-                        println!("{}@{}", reference.model, reference.revision);
-                    }
-                }
-            }
-        },
         Command::Search(args) => search(args).await?,
         Command::Daemon { command } => daemon(command).await?,
         Command::Status(args) => {
@@ -275,7 +177,7 @@ async fn search(args: SearchArgs) -> Result<()> {
         chunk_tokens: args.chunk_tokens,
         overlap: args.overlap,
     };
-    let client = worker::connect(&root, args.data_dir.as_deref(), args.runtime.as_deref()).await?;
+    let client = worker::connect(&root).await?;
     let reply: SearchReply = ipc::exchange(client, &request).await?;
     anyhow::ensure!(
         reply.refreshed,
@@ -286,14 +188,9 @@ async fn search(args: SearchArgs) -> Result<()> {
 
 async fn daemon(command: DaemonCommand) -> Result<()> {
     match command {
-        DaemonCommand::Start {
-            repo,
-            data_dir,
-            runtime,
-            foreground,
-        } => {
+        DaemonCommand::Start { repo, foreground } => {
             let root = repository(repo.as_deref())?;
-            worker::start(root, data_dir, runtime, foreground).await
+            worker::start(root, foreground).await
         }
         DaemonCommand::Stop { repo } => worker::stop(&repository(repo.as_deref())?).await,
         DaemonCommand::Status { repo } => {
@@ -460,7 +357,7 @@ mod tests {
 
     #[test]
     fn unsupported_commands_are_rejected() {
-        for name in ["open", "index", "install-hook"] {
+        for name in ["open", "index", "install-hook", "model"] {
             let error = Cli::try_parse_from(["den", name]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
         }

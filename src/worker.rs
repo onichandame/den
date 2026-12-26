@@ -62,6 +62,20 @@ enum Status {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct Reply {
     status: Status,
+    // Older workers only returned status.
+    #[serde(default)]
+    compatibility: Option<String>,
+}
+
+// Bump the protocol if requests or responses change incompatibly. A model
+// upgrade must reach the new worker before the index fingerprint is checked.
+fn compatibility() -> String {
+    use den::models::{DEFAULT_REVISION, TOKENIZER_SHA256, WEIGHTS_SHA256};
+    format!(
+        "1:{}:{DEFAULT_REVISION}:{WEIGHTS_SHA256}:{TOKENIZER_SHA256}:{}",
+        env!("CARGO_PKG_VERSION"),
+        den::index::ENCODING
+    )
 }
 
 async fn probe(client: Client) -> Result<Reply> {
@@ -88,7 +102,7 @@ pub async fn status(root: &Path, json: bool) -> Result<()> {
         .await?
         .context("daemon is not running")?;
     if json {
-        println!("{}", serde_json::to_string(&reply)?);
+        println!("{}", serde_json::json!({"status":reply.status}));
     } else {
         println!(
             "{}",
@@ -101,25 +115,31 @@ pub async fn status(root: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn start(
-    root: PathBuf,
-    data_dir: Option<PathBuf>,
-    runtime: Option<PathBuf>,
-    foreground: bool,
-) -> Result<()> {
+pub async fn start(root: PathBuf, foreground: bool) -> Result<()> {
     if foreground {
         #[cfg(feature = "bekko")]
-        return server::run(root, data_dir, runtime).await;
+        return server::run(root).await;
         #[cfg(not(feature = "bekko"))]
         bail!("starting the daemon requires building den with the bekko feature");
     }
-    if probe_existing(&Endpoint::new(&root)?).await?.is_none() {
-        let client = connect(&root, data_dir.as_deref(), runtime.as_deref()).await?;
-        tokio::time::timeout(PROBE_TIMEOUT, probe(client))
-            .await
-            .context("daemon status timed out")??;
-    }
+    let client = connect(&root).await?;
+    tokio::time::timeout(PROBE_TIMEOUT, probe(client))
+        .await
+        .context("daemon status timed out")??;
     Ok(())
+}
+
+// Called only under daemon.lock. Recheck after taking the lock so concurrent
+// upgraders never shut down a worker another client has just started.
+async fn reuse_or_stop(root: &Path, endpoint: &Endpoint) -> Result<bool> {
+    let Some(reply) = probe_existing(endpoint).await? else {
+        return Ok(false);
+    };
+    if reply.compatibility.as_deref() == Some(&compatibility()) {
+        return Ok(true);
+    }
+    stop(root).await.context("retire incompatible den worker")?;
+    Ok(false)
 }
 
 pub async fn stop(root: &Path) -> Result<()> {
@@ -161,16 +181,16 @@ async fn startup_lock(root: &Path, name: &str) -> Result<File> {
     }
 }
 
-pub async fn connect(
-    root: &Path,
-    data_dir: Option<&Path>,
-    runtime: Option<&Path>,
-) -> Result<Client> {
+pub async fn connect(root: &Path) -> Result<Client> {
     let endpoint = Endpoint::new(root)?;
-    if let Some(client) = endpoint.connect().await? {
-        return Ok(client);
+    if probe_existing(&endpoint)
+        .await?
+        .is_some_and(|r| r.compatibility.as_deref() == Some(&compatibility()))
+    {
+        if let Some(client) = endpoint.connect().await? {
+            return Ok(client);
+        }
     }
-
     anyhow::ensure!(
         cfg!(feature = "bekko"),
         "starting the daemon requires building den with the bekko feature"
@@ -180,8 +200,10 @@ pub async fn connect(
     // concurrent foreground start owns only daemon.lock during initialization.
     let _launch = startup_lock(root, "daemon-start.lock").await?;
     let initializing = startup_lock(root, "daemon.lock").await?;
-    if let Some(client) = endpoint.connect().await? {
-        return Ok(client);
+    if reuse_or_stop(root, &endpoint).await? {
+        if let Some(client) = endpoint.connect().await? {
+            return Ok(client);
+        }
     }
     drop(initializing);
     let mut command = Command::new(std::env::current_exe()?);
@@ -190,13 +212,6 @@ pub async fn connect(
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    if let Some(path) = data_dir {
-        command.arg("--data-dir").arg(path);
-    }
-    if let Some(path) = runtime {
-        command.arg("--runtime").arg(path);
-    }
-
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -247,6 +262,38 @@ mod tests {
     use super::*;
     use interprocess::local_socket::tokio::prelude::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn legacy_worker_is_retired_before_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(".den")).unwrap();
+        let endpoint = Endpoint::new(tmp.path()).unwrap();
+        let listener = endpoint.listen().unwrap();
+        let legacy = async move {
+            for (method, status) in [("status", "busy"), ("shutdown", "stopping")] {
+                let mut stream = listener.accept().await.unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&request).unwrap()["method"],
+                    method
+                );
+                stream
+                    .write_all(format!("{{\"status\":\"{status}\"}}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(reuse_or_stop(tmp.path(), &endpoint), legacy)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+    }
 
     #[tokio::test]
     async fn probe_requires_a_valid_status_reply_and_never_sends_a_search() {

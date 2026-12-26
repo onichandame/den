@@ -4,7 +4,9 @@
 instructions below describe the original design through 0.2.0. For 0.3.0,
 follow [D-018](decisions.md#d-018-on-demand-indexing-and-embedding-reuse)
 and the [indexing roadmap](DOCUMENT_MAINTENANCE.md#on-demand-indexing).
-See the [agent guide](../AGENTS.md) for the current CLI.
+See the [agent guide](../AGENTS.md) for the current CLI. The historical
+model store and ONNX deployment sections below are superseded by the
+[single-file build](MODEL_STORAGE.md).
 
 ## 1. Purpose
 

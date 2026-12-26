@@ -57,6 +57,13 @@ class ReleaseSizeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or empty model"):
             measure(self.tar())
 
+    def test_standalone_release_requires_a_nonempty_executable(self):
+        self.files = {"den": b"single executable"}
+        self.assertEqual(measure(self.tar())[1]["unpacked"], {"cli": 17})
+        self.files = {"den": b""}
+        with self.assertRaisesRegex(ValueError, "missing or empty cli"):
+            measure(self.tar())
+
     def test_truncated_gzip(self):
         path = self.tar()
         with path.open("r+b") as stream:

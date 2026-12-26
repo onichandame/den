@@ -3,8 +3,7 @@
 ## Scope
 
 This prototype validates local inference using Bekko a8m and ONNX Runtime.
-It is separate from the main `den search` command, but shares the same model
-storage and pinned revision implementation.
+The optional example uses explicit local files. The default CLI uses Candle.
 
 Source model: `hotchpotch/bekko-embedding-v1-a8m`, pinned revision
 `c721113d59a1d91b447450324f51c4b3332c924a`.
@@ -19,15 +18,14 @@ embedding table. Do not infer download size or total memory from that name.
 
 ## Run
 
-The example now downloads model assets on demand using the persistent storage
-and model commit pin described in `MODEL_STORAGE.md`. The following assumes an official Linux ARM64
+The following assumes an official Linux ARM64
 ONNX Runtime 1.22.0 library, compatible with the pinned `ort` rc.10 binding.
 Other platforms need their matching runtime binary.
 
 ```sh
-cargo run --release --features bekko --example bekko -- \
+cargo run --release --features ort-probe --example bekko -- \
   --runtime /path/to/libonnxruntime.so.1.22.0 \
-  --project-dir . \
+  --model target/den-model/model.onnx --tokenizer target/den-model/tokenizer.json \
   --document docs/decisions.md \
   --cases tests/fixtures/bekko_cases.json \
   --threads 1 --max-tokens 512 --dimensions 384 --iterations 5 \

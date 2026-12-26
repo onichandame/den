@@ -9,7 +9,7 @@ use den::{
     database,
     embedding::Bekko,
     index::{RefreshOptions, MAX_THREADS},
-    models::{select_reference, Bundle, ModelStore, DEFAULT_REVISION},
+    models::{ModelRef, WEIGHTS_SHA256},
     source::DocumentCache,
 };
 use interprocess::local_socket::tokio::{prelude::*, Listener, Stream};
@@ -27,46 +27,15 @@ use tokio::{
     time::Instant,
 };
 
-pub(super) async fn run(
-    root: PathBuf,
-    data_dir: Option<PathBuf>,
-    runtime: Option<PathBuf>,
-) -> Result<()> {
+pub(super) async fn run(root: PathBuf) -> Result<()> {
     let endpoint = Endpoint::new(&root)?;
     // A manual foreground start can race an automatic start. Only the
     // lock owner may load a model and reclaim a stale Unix socket.
     let initializing = super::startup_lock(&root, "daemon.lock").await?;
-    if super::probe_existing(&endpoint).await?.is_some() {
+    if super::reuse_or_stop(&root, &endpoint).await? {
         return Ok(());
     }
-    let store = ModelStore::new(data_dir.as_deref())?;
-    let reference = select_reference(&store, Some(&root), None)?;
-    eprintln!("Preparing pinned model and tokenizer");
-    let bundle = Bundle::discover()?;
-    let files = match &bundle {
-        Some(bundle) if reference.revision == DEFAULT_REVISION => bundle.model()?,
-        _ => store.local(&reference)?,
-    };
-    eprintln!("Preparing ONNX Runtime");
-    let runtime = match runtime {
-        Some(path) => path,
-        None => match &bundle {
-            Some(bundle) => bundle.runtime()?,
-            None => store
-                .runtime()
-                .context("install the full den archive or run `den model fetch`")?,
-        },
-    };
-    ort::init_from(
-        runtime
-            .canonicalize()?
-            .to_str()
-            .context("runtime path is not UTF-8")?,
-    )
-    .with_name("den-daemon")
-    .commit()?;
-    eprintln!("Loading embedding model");
-    let model = den::embedding::Bekko::load(&files.model, &files.tokenizer, 1, 512, 384)?;
+    let model = Bekko::load(512)?;
     let pool = database::open(&root.join(".den/index.sqlite")).await?;
     let listener = endpoint.listen().context("listen for daemon requests")?;
     // Only initialization requires serialization. Keeping this lock during
@@ -78,8 +47,7 @@ pub(super) async fn run(
         documents: Arc::default(),
         root,
         pool,
-        reference: files.reference,
-        model_sha256: files.model_sha256,
+        reference: ModelRef::embedded(),
     };
     serve(listener, Arc::new(state)).await
 }
@@ -92,7 +60,7 @@ async fn handle_daemon(request: DaemonRequestOwned, state: &DaemonState) -> Resu
         &state.root,
         &state.reference,
         RefreshOptions {
-            model_sha256: Some(&state.model_sha256),
+            model_sha256: Some(WEIGHTS_SHA256),
             workers: workers.as_deref(),
             chunk_tokens: request.chunk_tokens,
             overlap: request.overlap,
@@ -136,7 +104,6 @@ struct DaemonState {
     root: PathBuf,
     pool: sqlx::SqlitePool,
     reference: den::models::ModelRef,
-    model_sha256: String,
 }
 
 impl DaemonState {
@@ -228,7 +195,7 @@ async fn serve(listener: Listener, state: Arc<DaemonState>) -> Result<()> {
     let mut shutdown = None;
     loop {
         // Only one operation at a time touches the index and model. Keep the
-        // socket loop responsive while Git and ONNX run synchronous work.
+        // socket loop responsive while Git and Candle run synchronous work.
         if running.is_empty() {
             if let Some((stream, request)) = pending.pop_front() {
                 let state = state.clone();
@@ -266,7 +233,7 @@ async fn serve(listener: Listener, state: Arc<DaemonState>) -> Result<()> {
                     Request::Control(Control::Status) => {
                         // Observation alone must not prevent idle expiry.
                         let status = if running.is_empty() { super::Status::Ready } else { super::Status::Busy };
-                        writing.spawn(write_reply(stream, serde_json::to_vec(&super::Reply {status})?));
+                        writing.spawn(write_reply(stream, serde_json::to_vec(&super::Reply {status, compatibility:Some(super::compatibility())})?));
                     }
                     Request::Control(Control::Shutdown) => {
                         // Finish queued jobs and replies, not half-open connections.

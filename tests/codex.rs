@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use std::{
     env, fs,
-    io::Write,
+    io::{Seek, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -109,19 +109,12 @@ fn user_edits_and_invalid_configuration_survive() {
 }
 
 fn hint(cmd: &mut Command, input: &str) -> String {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    // A missing skill lets the child exit without reading stdin. Prepare
+    // input before spawn so that path cannot race a write to a closed pipe.
+    let mut event = tempfile::tempfile().unwrap();
+    event.write_all(input.as_bytes()).unwrap();
+    event.rewind().unwrap();
+    let out = cmd.stdin(Stdio::from(event)).output().unwrap();
     assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
 }

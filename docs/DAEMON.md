@@ -6,8 +6,8 @@ identified by the current user's SID and a hash of the canonical repository
 path. The listener limits access to that user and the client checks the
 pipe owner. No network port or system service is needed.
 
-The worker loads the pinned embedding model, tokenizer, ONNX Runtime and
-SQLite pool once. Startup uses only [local assets](MODEL_STORAGE.md). It then serves newline-delimited JSON requests.
+The worker loads the [embedded encoder and tokenizer](MODEL_STORAGE.md)
+and opens its SQLite pool once. It serves newline-delimited JSON requests.
 
 ```text
 den daemon start --repo PATH
@@ -19,7 +19,7 @@ den search --repo PATH "query"
 `den search` reuses the current worker or launches one on demand. To start
 one explicitly, run `den daemon start`. On Unix and Windows this command
 returns after a background worker responds. A
-second start reuses a responsive worker, even during a long index update.
+second start reuses a compatible worker, even during a long index update.
 If a Windows host terminates every process in a job when the parent exits,
 the next client starts a new worker.
 
@@ -34,7 +34,12 @@ index freshness. Use `den status --json` for `{"status":"ready"}` or
 `{"status":"busy"}`. A missing endpoint, invalid response or two-second
 probe timeout returns a nonzero exit code. Model initialization has a
 separate startup deadline. Older workers may lack this probe.
-Use `den daemon stop` followed by `den daemon start` to switch versions.
+The internal status reply includes the den version, protocol and encoder identity. Search
+and start recheck a mismatch under the startup lock, gracefully stop the
+incompatible worker and start the embedded encoder. A legacy worker that
+answers status without an identity is incompatible. If the status probe
+itself fails, stop the older worker explicitly. Public status JSON keeps
+its original shape.
 
 Two file locks in `.den` coordinate cold starts. The launching client holds
 `daemon-start.lock` while it waits for readiness. The worker holds
@@ -74,25 +79,17 @@ entire input. Inference reserves space for the tokenizer's special tokens,
 truncates each input locally and then applies the model's template. Changing
 the thread budget or chunk size leaves the tokenizer and session in place.
 
-Each daemon owns one ONNX Runtime CPU session for indexing and queries.
-Workers use [concurrent synchronous runs on the same session](https://onnxruntime.ai/docs/reference/high-level-design.html#key-design-decisions).
-Each call owns its input tensors, output slot and result. Intra-op and
-inter-op thread counts stay at one. Two or more unique new chunks can
-run concurrently when the thread budget permits. A single new chunk
-runs on the calling thread.
-
-The Rust binding in `ort` 2.0.0-rc.10 requires exclusive access for its
-high-level `run` method. The private `Bekko::run_cpu` wrapper calls
-`OrtApi::Run` through the loaded runtime. It retains the session for
-the lifetime of each returned value. The session uses the default CPU
-provider only. Recheck concurrency guarantees before changing providers.
+Indexing and queries share immutable Candle CPU weights. Each invocation
+owns its activations and expands only the requested INT4 token rows.
+Two or more unique new chunks can run concurrently when the thread
+budget permits. A single new chunk runs on the calling thread.
 
 File order determines index insertion order. Each request scans the
 selection once. It publishes changed chunks and vectors in one SQLite
 transaction after all inference succeeds. An edit during inference can
 appear on the next request. A failed refresh leaves the prior index intact.
-The worker writes a missing model reference before publishing the index.
-If the SQLite write fails, the verified model reference may remain on disk.
+The index records the model and tokenizer digests with the encoding
+contract. The worker ignores legacy project pins.
 
 ## Incremental reads
 
@@ -139,11 +136,10 @@ both successful reads and failures within the request.
 ## Verification
 
 With Git installed, run the offline tests and then the real worker tests.
-For source builds, prepare the pinned model and runtime before the worker tests.
+See [model packaging](MODEL_STORAGE.md) for offline source builds.
 
 ```sh
 cargo test --locked --all-targets --features bekko
-cargo run --locked --release -- model fetch
 cargo test --locked --release --test search_cli -- --ignored --test-threads=1
 ```
 
@@ -166,7 +162,7 @@ these tests on each native architecture.
 
 Run this optional Python 3 benchmark from the repository root with Git
 installed. Each trial uses a new temporary worktree and a foreground
-worker. The pinned model and runtime are available before timing starts.
+worker. The executable already contains its encoder when timing starts.
 
 ```sh
 cargo build --release --locked

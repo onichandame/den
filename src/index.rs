@@ -15,12 +15,16 @@ use std::{
     path::Path,
 };
 
+pub const ENCODING: &str = "bekko-int4-32-v1;raw-v1;mean-mask-l2;384";
+
 #[derive(Serialize, Deserialize)]
 struct Pipeline {
     model: ModelRef,
     // The HF revision alone cannot distinguish derived and original weights.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_sha256: Option<String>,
+    #[serde(default)]
+    tokenizer_sha256: String,
     dimensions: usize,
     chunk_tokens: usize,
     overlap: usize,
@@ -32,15 +36,18 @@ impl Pipeline {
         Self {
             model,
             model_sha256: model_sha256.map(str::to_owned),
+            tokenizer_sha256: crate::models::TOKENIZER_SHA256.into(),
             dimensions: 384,
             chunk_tokens: tokens,
             overlap,
-            contract: concat!(
-                "raw-v1;mean-mask-l2;text-splitter-0.33.0;tokenizers-0.23.2;",
-                "routes-v1-ignore-0.4.33;tree-sitter-0.27.1;",
-                "grammars-rust-0.24.2-python-0.25.0-js-0.25.0-ts-0.23.2-go-0.25.0-bash-0.25.1"
-            )
-            .to_owned(),
+            contract: format!(
+                "{ENCODING};{}",
+                concat!(
+                    "text-splitter-0.33.0;tokenizers-0.23.2;",
+                    "routes-v1-ignore-0.4.33;tree-sitter-0.27.1;",
+                    "grammars-rust-0.24.2-python-0.25.0-js-0.25.0-ts-0.23.2-go-0.25.0-bash-0.25.1"
+                )
+            ),
         }
     }
 
@@ -100,21 +107,6 @@ pub async fn refresh(
     let _guard = RefreshLock(lock);
     let started = unix_ns(std::time::SystemTime::now()).context("invalid system clock")?;
 
-    let check_pin = || -> Result<bool> {
-        let pin = ModelRef::read(root)?;
-        ensure!(
-            pin.as_ref().is_none_or(|pin| pin == reference),
-            "model reference changed; run `den daemon stop` and search again"
-        );
-        Ok(pin.is_some())
-    };
-    let pinned = check_pin()?;
-    let pin_if_missing = || -> Result<()> {
-        if !pinned && !check_pin()? {
-            reference.write(root)?;
-        }
-        Ok(())
-    };
     let previous: Option<(String, String, String, Option<i64>)> =
         sqlx::query_as("SELECT fingerprint,config_json,source_kind,refresh_started_ns FROM index_config WHERE id=1")
             .fetch_optional(pool)
@@ -179,7 +171,6 @@ pub async fn refresh(
     // Paths left in the previous index are deletions (including newly ignored drafts).
     let content_changed = force || !changed.is_empty() || !old.is_empty();
     if !content_changed && metadata.is_empty() && !advance {
-        pin_if_missing()?;
         return Ok(snapshot);
     }
     let prepared = if changed.is_empty() {
@@ -189,8 +180,6 @@ pub async fn refresh(
         split_files(changed, &chunker, options.workers)?
     };
     let vectors = prepare_vectors(pool, &prepared, force, options.workers, encode).await?;
-    // A failed first pin must never leave a newly committed index behind.
-    pin_if_missing()?;
     publish(
         pool,
         content_changed.then_some(&pipeline),
@@ -448,7 +437,7 @@ mod tests {
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let reference = ModelRef::embedded();
         let workers = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
@@ -538,7 +527,7 @@ mod tests {
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let reference = ModelRef::embedded();
         let make_chunker = |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap);
         let workers = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
@@ -618,7 +607,7 @@ mod tests {
         fs::write(&path, "same").unwrap();
         let db = root.join(".den/index.sqlite");
         let pool = database::open(&db).await.unwrap();
-        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let reference = ModelRef::embedded();
         let options = RefreshOptions::default();
         let first = refresh(
             &pool,
@@ -713,55 +702,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_initial_pin_does_not_publish() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        git(&root, &["init", "-q"]);
-        fs::write(root.join(".gitattributes"), "*.txt den-knowledge\n").unwrap();
-        fs::write(root.join("a.txt"), "content").unwrap();
-        let pool = database::open(&root.join(".den/index.sqlite"))
-            .await
-            .unwrap();
-        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
-        let pin = root.join(".den/model.json");
-        let make_chunker = |tokens, overlap| Chunker::new(tokenizer(), tokens, overlap);
-        let result = refresh(
-            &pool,
-            &root,
-            &reference,
-            RefreshOptions::default(),
-            make_chunker,
-            |_| {
-                fs::create_dir(&pin)?;
-                Ok(vec![1.0; 384])
-            },
-        )
-        .await;
-        assert!(result.unwrap_err().to_string().contains("model.json"));
-        for table in ["index_config", "files", "chunks", "chunk_vectors"] {
-            let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(count, 0, "{table}");
-        }
-        fs::remove_dir(&pin).unwrap();
-        refresh(
-            &pool,
-            &root,
-            &reference,
-            RefreshOptions::default(),
-            make_chunker,
-            |_| Ok(vec![1.0; 384]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(generation(&pool).await, 1);
-        assert_eq!(ModelRef::read(&root).unwrap().as_ref(), Some(&reference));
-        pool.close().await;
-    }
-
-    #[tokio::test]
     async fn changing_weights_at_the_same_revision_rebuilds_once() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -771,11 +711,7 @@ mod tests {
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let reference = ModelRef::new(
-            crate::models::BEKKO.into(),
-            crate::models::DEFAULT_REVISION.into(),
-        )
-        .unwrap();
+        let reference = ModelRef::embedded();
         let calls = AtomicUsize::new(0);
         // A v0.3.2 pipeline has no artifact digest. Later runs can switch between
         // bundled INT4 and upstream weights without changing the project pin.
@@ -808,7 +744,7 @@ mod tests {
             .unwrap();
             assert_eq!(generation(&pool).await, expected);
             assert_eq!(calls.load(Ordering::Relaxed), expected as usize);
-            assert_eq!(ModelRef::read(&root).unwrap().as_ref(), Some(&reference));
+            assert!(!root.join(".den/model.json").exists());
         }
         pool.close().await;
     }
@@ -825,7 +761,7 @@ mod tests {
         let pool = database::open(&root.join(".den/index.sqlite"))
             .await
             .unwrap();
-        let reference = ModelRef::new(crate::models::BEKKO.to_owned(), "a".repeat(40)).unwrap();
+        let reference = ModelRef::embedded();
         let model = root.join("tokenizer.json");
         tokenizer().save(&model, false).unwrap();
         let calls = AtomicUsize::new(0);

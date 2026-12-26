@@ -103,7 +103,10 @@ def measure(path):
         key = component(name.name)
         unpacked[key] = unpacked.get(key, 0) + size
         packed[key] = packed.get(key, 0) + compressed
-    for key in ("cli", "model", "tokenizer", "runtime", "notices"):
+    exe = "den.exe" if target.startswith("windows-") else "den"
+    single = seen == {PurePosixPath(exe)}
+    required = ("cli",) if single else ("cli", "model", "tokenizer", "runtime", "notices")
+    for key in required:
         if not unpacked.get(key):
             raise ValueError(f"{path.name}: missing or empty {key}")
     packed["container"] = download - sum(packed.values())

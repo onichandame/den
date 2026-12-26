@@ -60,9 +60,6 @@ try {
             if ($bundle -cne $Matches[1]) { throw "den: multiple asset directories in $asset" }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $source $Matches[2]))
         }
-        if (!$bundle -and $Version -cnotmatch '^v0\.(1\.\d+|2\.\d+|3\.[01])$') {
-            throw "den: missing offline bundle in $asset"
-        }
         if ($bundle -and $zip.Entries.Count -ne ($required.Count + 1)) {
             throw "den: incomplete offline bundle in $asset"
         }
@@ -75,6 +72,12 @@ try {
         throw "den: $asset did not report the expected version $Version"
     }
 
+    if (!$bundle -and $Version -cnotmatch '^v0\.(1\.\d+|2\.\d+|3\.[01])$') {
+        $helpText = & $candidate --help
+        if ($LASTEXITCODE -ne 0 -or $helpText -cnotcontains 'Embedded encoder') {
+            throw "den: missing offline model in $asset"
+        }
+    }
     if ($bundle) {
         $models = & $candidate model list --data-dir (Join-Path $stage 'empty')
         if ($LASTEXITCODE -ne 0 -or !$models) { throw "den: invalid offline bundle in $asset" }

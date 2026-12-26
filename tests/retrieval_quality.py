@@ -62,11 +62,15 @@ def search(den, corpus, queries, attributes, flags=FLAGS):
             path = root / name
             path.parent.mkdir(exist_ok=True, parents=True)
             path.write_bytes(data)
+        # Older archives support --data-dir. Never let a pre-existing store
+        # supply their assets when comparing them with single-file builds.
+        help_text = subprocess.check_output([den, "search", "--help"], text=True)
+        store = ["--data-dir", ".den/empty"] if "--data-dir" in help_text else []
         rankings = {}
         try:
             for key, query in queries.items():
                 raw = subprocess.check_output(
-                    [den, "search", *flags, "--data-dir", ".den/empty", "--", query],
+                    [den, "search", *flags, *store, "--", query],
                     cwd=root, timeout=600,
                 )
                 result = json.loads(raw)

@@ -241,3 +241,15 @@ before shipping and loading it. See the [candidate results](EMBEDDING_CANDIDATES
 Keep the full upstream commit in the project pin. Include the actual
 ONNX file digest in the index fingerprint so switching weights at the
 same revision rebuilds the vectors on the next search by the new worker.
+
+## D-022: Embed one encoder in the executable
+
+Select one Bekko revision at build time. Embed its compressed INT4
+weights, tokenizer and notice with the Candle CPU implementation.
+This supersedes the writable model store and project pins in D-009
+and the adjacent runtime and model directory in D-020. Keep the
+block-32 quantization from D-021. Users switch models by upgrading den.
+Leave existing pins and caches untouched. The worker checks compatibility
+on connection and the index records the actual encoder identity.
+
+See [model packaging](MODEL_STORAGE.md) and the [runtime study](RUNTIME_COST.md).

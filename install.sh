@@ -21,11 +21,14 @@ matches_version() {
 mkdir -p "$install_dir"
 tmp=$(mktemp -d "$install_dir/.den-XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-# An empty store prevents a source build or an old cached model masking a missing bundle.
+# Support both single-file releases and legacy releases with adjacent assets.
 has_bundle() {
   models=$("$1" model list --data-dir "$tmp/empty" 2>/dev/null) && [ -n "$models" ]
 }
-if matches_version "$install_dir/den" && has_bundle "$install_dir/den"; then
+has_embedded_model() {
+  "$1" --help 2>/dev/null | grep -q '^Embedded encoder'
+}
+if matches_version "$install_dir/den" && { has_embedded_model "$install_dir/den" || has_bundle "$install_dir/den"; }; then
   echo "den $version is already installed"
   exit 0
 fi
@@ -33,12 +36,7 @@ fi
 curl -fL "https://github.com/$repo/releases/download/$version/$asset" -o "$tmp/$asset"
 bundle=$(tar -tzf "$tmp/$asset" | sed -n 's,^\(den-assets-[a-zA-Z0-9_.-]*\)/model.onnx$,\1,p')
 case "$bundle" in
-  '')
-    # Keep existing binary-only releases installable by version.
-    case "$version" in
-      v0.1.*|v0.2.*|v0.3.0|v0.3.1) tar -xzf "$tmp/$asset" -C "$tmp" den ;;
-      *) echo "den: missing offline bundle in $asset" >&2; exit 1 ;;
-    esac ;;
+  '') tar -xzf "$tmp/$asset" -C "$tmp" den ;;
   *[!a-zA-Z0-9_.-]*) echo "den: invalid bundle name" >&2; exit 1 ;;
   *) tar -xzf "$tmp/$asset" -C "$tmp" den "$bundle" ;;
 esac
@@ -51,7 +49,12 @@ if ! matches_version "$tmp/den"; then
   echo "den: $asset did not report the expected version $version" >&2
   exit 1
 fi
-if [ -n "$bundle" ]; then
+if [ -z "$bundle" ]; then
+  case "$version" in
+    v0.1.*|v0.2.*|v0.3.0|v0.3.1) ;;
+    *) has_embedded_model "$tmp/den" || { echo "den: missing offline model in $asset" >&2; exit 1; } ;;
+  esac
+else
   if [ -L "$tmp/$bundle" ] || [ -L "$install_dir/$bundle" ] || ! has_bundle "$tmp/den"; then
     echo "den: invalid offline bundle in $asset" >&2
     exit 1

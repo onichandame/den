@@ -15,9 +15,7 @@ implementation.
 
 ## CLI contract
 
-The CLI is implemented in Rust with `clap`. All configuration for the first
-version must come from explicit CLI flags. The approved exception is the
-standard XDG data directory for persistent models; `--data-dir` overrides it.
+The CLI is implemented in Rust with `clap`. All configuration must come from explicit CLI flags.
 Do not add other environment-variable configuration.
 
 The public command surface is:
@@ -28,8 +26,6 @@ den daemon start
 den daemon stop
 den daemon status
 den status
-den model fetch
-den model list
 den codex install
 den codex status
 den codex uninstall
@@ -43,11 +39,12 @@ Search refreshes the worktree index on demand. Do not install a hook,
 stage a document or invoke a separate indexing command to make it searchable.
 
 Model versions mean full Hugging Face repository commit SHAs. See
-[docs/MODEL_STORAGE.md](docs/MODEL_STORAGE.md) for portable project references and persistent downloads.
+[docs/MODEL_STORAGE.md](docs/MODEL_STORAGE.md) for build-time preparation of the single embedded encoder. Search never downloads assets.
 
 The optional Bekko/ONNX prototype is an example executable, not a public
 command. See [docs/BEKKO_EXPERIMENT.md](docs/BEKKO_EXPERIMENT.md) for flags, encoding rules, and measurements.
-Run `cargo test --all-targets --features bekko` when changing this backend.
+Run `cargo test --all-targets --features bekko` when changing the encoder.
+Use `--features ort-probe` for the optional ONNX example.
 
 `den search` starts a per-worktree worker on demand over a Unix
 socket or Windows named pipe. `den daemon start`

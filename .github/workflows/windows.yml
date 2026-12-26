@@ -30,16 +30,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: 'python -m pip install --only-binary=:all: -r scripts/quantization-requirements.txt'
       - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: cargo test --locked --release --target ${{ matrix.target }} --all-targets
-      - name: Download and load native ONNX Runtime
-        run: cargo test --locked --release --target ${{ matrix.target }} --test windows -- --ignored --exact windows_runtime_loads
-      - name: Stage the verified offline release
-        run: cargo run --locked --release --target ${{ matrix.target }} --example release_bundle -- target/${{ matrix.target }}/release/den.exe target/package
       - name: Test the worker, on-demand search and CRLF checkout with the pinned model
         timeout-minutes: 15
         run: cargo test --locked --release --target ${{ matrix.target }} --test search_cli -- --ignored --test-threads=1 --nocapture
@@ -53,8 +45,8 @@ jobs:
           $exe = 'target/${{ matrix.target }}/release/den.exe'
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe model list --json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path target/package | Out-Null
+          Copy-Item -LiteralPath $exe -Destination target/package/den.exe
           $archive = Join-Path $PWD "den-$version-${{ matrix.asset }}.zip"
           [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $PWD "target/package"), $archive)
           "archive=$archive" >> $env:GITHUB_OUTPUT

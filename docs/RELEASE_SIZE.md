@@ -28,6 +28,14 @@ replays the gzip stream, recording compressed input consumed at the start
 and end of each file's data. Attribution is approximate near boundaries
 because DEFLATE shares history and buffers bits. Archive totals are exact.
 
+## Single-file builds
+
+A release with only a root-level `den` or `den.exe` reports all weight,
+tokenizer, and inference bytes under `cli`. Compare archive totals to the
+historical baseline. An installation and offline search test establish that
+the executable actually contains a usable encoder. The size tool never
+executes an archive.
+
 ## Run a comparison
 
 Use Python 3.11+ from the repository root. The script reads local archives
